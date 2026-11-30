@@ -33,8 +33,8 @@ A partir de las conclusiones de la serie anterior (resumidas en `explicacion_mej
 - **`diffusion_generator.ipynb` (Difusión)**: entrena un modelo de difusión **DDPM / DDIM** sobre las mismas imágenes `64×64` adaptado al morphing entre dos caras reales.
 
 ### 4. Evaluación y resultados (`evaluacion/` y `gif/`)
-- **`evaluacion/comparativa_morphing.ipynb`**: evalúa los modelos entrenados frente a dos referencias sin entrenamiento —**mezcla directa (*cross-dissolve*)** y **transporte óptimo (Sinkhorn OT)**— sobre los 24 pares fijos de `test` (41 pasos por transición). Se comparan métricas cuantitativas (FID de fotogramas, nitidez, preservación de identidad y monotonía) junto a secuencias visuales.
-- **`evaluacion/direcciones_semanticas.ipynb`**: explora la interpretabilidad del espacio latente del VAE buscando direcciones asociadas a los atributos de CelebA (sonrisa, gafas, etc.).
+- **`evaluacion/comparativa_morphing.ipynb`**: evalúa los modelos entrenados frente a dos referencias sin entrenamiento —**mezcla directa (*cross-dissolve*)** y **transporte óptimo (Sinkhorn OT)**— sobre los 24 pares fijos de `test` (41 pasos por transición). Se comparan métricas cuantitativas (FID de fotogramas, nitidez, preservación de identidad y monotonía) junto a secuencias visuales. El modelo de difusión **no** está incluido: no evalúa los 24 pares fijos ni guarda sus fotogramas.
+- **`evaluacion/direcciones_semanticas.ipynb`** (extensión **opcional**, fuera de la comparativa): explora la interpretabilidad del espacio latente del VAE buscando direcciones asociadas a los atributos de CelebA (sonrisa, gafas, etc.). Es supervisado (usa las etiquetas de CelebA) y mide la capacidad de edición, no la calidad del morphing.
 - **`gif/`**: recopila animaciones de ejemplo generadas con los distintos modelos.
 
 En conjunto, los modelos generativos evitan la doble exposición (*ghosting*) de la mezcla directa y producen caras intermedias coherentes, a cambio de algo más de suavizado en los detalles finos respecto a las imágenes originales.
@@ -64,7 +64,7 @@ morphing/
    ```bash
    pip install -r requirements.txt
    ```
-   > El proyecto usa Keras 3 con backend PyTorch (`KERAS_BACKEND="torch"`) y detecta automáticamente CUDA, MPS (Apple Silicon) o CPU. En Linux/Windows con GPU NVIDIA, instala la versión de `torch` compatible con tu CUDA.
+   > Los modelos de `autoencoders/`, `mejoras_autoencoders/` y `evaluacion/` están escritos con **Keras sobre TensorFlow** (con GPU NVIDIA o Colab); `torch` se usa para el FID (`torchmetrics`) y para FaceNet (`facenet-pytorch`), y `preprocessing.ipynb` fija el backend de Keras a PyTorch solo para el preprocesado. Además de `requirements.txt`, hacen falta `tensorflow`, `torchmetrics`, `torch-fidelity`, `scikit-learn` y `facenet-pytorch` (instálalos en local con `pip`; en Colab, algunos notebooks los instalan por su cuenta).
 
 2. **Descargar CelebA:**
    Descarga el dataset desde [Kaggle (CelebA)](https://www.kaggle.com/datasets/jessicali9530/celeba-dataset) y colócalo en `data/` con esta estructura:
