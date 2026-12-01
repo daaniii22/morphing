@@ -138,6 +138,20 @@ donde:
   - Matiz teórico importante: al usar L1+SSIM+VGG en vez de una verosimilitud
     gaussiana pura (MSE), la pérdida no es un ELBO probabilístico estricto y
     BETA = 1.0 es un punto de partida empírico sin ajustar.
+  - ¿Por qué un prior gaussiano isotrópico estándar N(0, I) y no una normal
+    multivariante general? Una multivariante general N(μ, Σ) puede estirarse
+    en diagonal y formar una elipse con ejes correlacionados; fijar μ = 0 y
+    Σ = I convierte esa elipse en un círculo (hiperesfera en 256D) simétrico:
+      1) Sin huecos vacíos: compacta todas las caras en una misma nube continua
+         alrededor del origen, evitando zonas muertas al muestrear o interpolar.
+      2) Latente mejor estructurado: evita direcciones estiradas o privilegiadas
+         y mantiene una escala uniforme en todas las dimensiones.
+      3) Mucho menos costoso: el encoder solo predice un vector diagonal
+         `z_log_var` (256 valores) en lugar de una matriz 256x256, y la KL
+         tiene fórmula cerrada muy barata.
+      4) Muestreo e interpolación directos: basta muestrear coordenadas
+         independientes z ~ N(0, I) y las normas se concentran en la misma
+         hiperesfera (facilitando SLERP).
 - Optimizador: Adam + CosineDecay(1e-3 -> 1e-5 en 30 épocas) + EarlyStopping(6).
 
 

@@ -215,9 +215,18 @@ para FID y FaceNet para identidad).
     vídeo).
   - **Identidad punto medio**: `0.5 * (sim_A(0.5) + sim_B(0.5))`. Indica cuánto
     se parece la cara intermedia a ambas identidades de partida.
-  - **Monotonía (Spearman)**: promedio de `-Spearman(alpha, sim_A)` y
-    `+Spearman(alpha, sim_B)`. Mide si la identidad A cae y la B sube de forma
-    suave y sin retrocesos (`1.0` = perfectamente monótono).
+  - **Monotonía (Spearman, $\rho_S$)**: promedio de `-Spearman(alpha, sim_A)` y
+    `+Spearman(alpha, sim_B)`, es decir,
+    `0.5 * (-spearmanr(ALPHAS, sim_a)[0] + spearmanr(ALPHAS, sim_b)[0])`.
+    Mide qué tan suave y progresiva es la transición de identidad a lo largo de
+    `alpha` en `[0, 1]`: conforme avanza el morphing, la similitud FaceNet con
+    la cara origen `A` debe bajar de forma constante (de ahí el signo negativo) y
+    la similitud con la cara destino `B` debe subir de forma constante. Un valor
+    cercano a `1.0` (`0.949–0.967` en los modelos de 256 dimensiones no
+    adversariales: `mejora1`, `mejora3`, control `mejora4`, `VAE_complex1` y
+    `AE_complex2_VGG`) indica una transición ordenada sin retrocesos ni desviaciones
+    hacia otras identidades; valores más bajos revelan fluctuaciones o
+    estancamientos en la trayectoria.
 
   Inferencia estadística:
   - Para cada métrica se calcula la diferencia pareada por par (`método - Sinkhorn`)

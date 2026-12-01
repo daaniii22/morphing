@@ -122,7 +122,10 @@ Detalles de diseño del discriminador:
   donde `L_recon = 0.5*L1 + 0.5*(1 - SSIM) + 1e-4*VGG16`.
   (Se conserva la pérdida de reconstrucción del VAE en lugar de reemplazarla por
   activaciones internas del discriminador como en Larsen et al., para mantener
-  comparabilidad con la serie).
+  comparabilidad con la serie. La explicación de por qué se usa el prior
+  gaussiano isotrópico estándar N(0, I) frente a una normal multivariante
+  general está en la sección 4 de `autoencoders/VAE_complex1.ipynb` y en
+  `resumenes/VAE_complex1.txt`).
 - Tiempo de entrenamiento en Colab T4: ~188 s/época (~31 min las 10 épocas; el
   control tardó ~184 s/época).
 

@@ -131,7 +131,10 @@ prácticamente NO varía (~100 s/época para todos), pero los parámetros sí:
   L_total = [0.5 * L1 + 0.5 * (1 - SSIM) + 1e-4 * L_VGG] + β * (D_KL / 12288)
 donde D_KL se suma sobre las z dimensiones del latente (por tanto, a menor z,
 menor peso relativo de la KL en la pérdida total: 1.5% en z=16, 3.1% en z=32,
-6.2% en z=64 y 17.6% en z=256 con β=1).
+6.2% en z=64 y 17.6% en z=256 con β=1). La justificación de esta pérdida, de la
+normalización y del uso del prior gaussiano isotrópico estándar N(0, I) (frente
+a una normal multivariante general) está en la sección 4 de `VAE_complex1.ipynb`
+(y en `resumenes/VAE_complex1.txt`).
 
 
 5. PROTOCOLO DE EVALUACIÓN Y MÉTRICAS DE MORPHING
