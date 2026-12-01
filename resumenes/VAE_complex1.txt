@@ -1,0 +1,204 @@
+================================================================================
+RESUMEN DEL NOTEBOOK: VAE_complex1.ipynb
+Título: VAE Complex 1 — Autoencoder variacional derivado de AE_complex2_VGG
+================================================================================
+
+1. QUÉ SE BUSCA (OBJETIVO E HIPÓTESIS)
+--------------------------------------------------------------------------------
+Este notebook da el salto de los autoencoders deterministas (AE) a los
+AUTOENCODERS VARIACIONALES (VAE).
+
+Tras comprobar en AE_complex3.ipynb que agrandar el AE determinista no compensaba
+el coste, este experimento ataca el problema de fondo identificado en la sección
+10.2 de AE_complex2_VGG: en un AE determinista el espacio latente tiene enormes
+zonas vacías que el decoder nunca ha visto durante el entrenamiento, lo que
+puede perjudicar la interpolación (morphing) e impide generar caras nuevas desde
+ruido aleatorio.
+
+Para aislar exactamente qué aporta el paso a VAE, se construye una variante
+controlada de AE_complex2_VGG (FID = 61.17): misma arquitectura convolucional,
+mismo RGB 64x64, mismo latente 256, misma pérdida de reconstrucción (L1 + SSIM
++ VGG), misma semilla, mismo CosineDecay y 30 épocas. Lo único que cambia son
+los mecanismos propios de un VAE: codificación probabilística (media y
+log-varianza), truco de reparametrización y regularización con divergencia KL.
+
+
+2. CÓMO SE HACE (DATOS, CONFIGURACIÓN Y MEMORIA)
+--------------------------------------------------------------------------------
+- Datos: data/processed/ RGB 64x64x3 en [0, 1] (60k train, 5k val, 10k test).
+- Hiperparámetros principales:
+    * SEED = 1234 | IMG_SIZE = 64 | CHANNELS = 3 | LATENT_DIM = 256.
+    * BATCH_SIZE = 128 (lote real sin acumulación de gradientes).
+    * EPOCHS = 30 | BETA = 1.0 (peso de la KL normalizada por 12.288).
+- Entrega de lotes con BatchSequence (PyDataset desde RAM):
+  En una GPU de 4 GB (RTX 3050), pasar x_train entero (~2.95 GB en float32) a
+  fit() causaba un error OOM al intentar copiarlo todo de golpe a VRAM. Con
+  BatchSequence solo se envía 1 lote de 128 imágenes (~6 MB) por paso, sin
+  cambiar el modelo, la pérdida ni el tamaño de lote efectivo.
+- Checkpoints en autoencoders/checkpoints/ bajo vae_complex1_latent256:
+    * encoder_vae_complex1_latent256.keras (devuelve [z_mean, z_log_var, z])
+    * decoder_vae_complex1_latent256.keras
+    * vae_complex1_latent256_history.json
+  (No se guarda un único archivo .keras del VAE porque tiene un train_step
+  propio; se reconstruye el modelo determinista cargando encoder y decoder).
+
+
+3. ARQUITECTURA EXPLICADA EN DETALLE
+--------------------------------------------------------------------------------
+3.1 ¿Qué es un VAE y cómo funciona de forma sencilla frente a un AE normal?
+Imagina la diferencia con una metáfora muy clara:
+  - En un AUTOENCODER DETERMINISTA (AE_complex2_VGG), el encoder asigna a cada
+    foto de una persona un ÚNICO punto exacto en un mapa de 256 dimensiones.
+    Las fotos quedan como pequeñas islas aisladas rodeadas de océano vacío; si
+    trazas una recta entre dos islas (morphing) o pinchas un punto al azar del
+    mapa, caes en agua que el decoder nunca aprendió a dibujar.
+  - En un AUTOENCODER VARIACIONAL (VAE), el encoder ya no devuelve un solo
+    punto, sino una "nube" gaussiana centrada en una media μ (z_mean) y con una
+    anchura σ (derivada de z_log_var): q(z|x) = N(μ(x), σ²(x)).
+    Durante el entrenamiento se extrae un punto aleatorio z dentro de esa nube
+    y se le pide al decoder que reconstruya la misma cara. Al mismo tiempo, la
+    divergencia KL empuja todas las nubes para que se solapen y formen juntas
+    una distribución normal estándar N(0, I) centrada en el origen.
+
+¿Por qué hace falta el "truco de reparametrización" (capa Sampling)?
+Porque muestrear un número aleatorio directamente no se puede derivar (rompe la
+retropropagación). El truco consiste en sacar el azar fuera de la red:
+      ε ~ N(0, I)   (ruido externo)
+      z = μ + exp(0.5 * log_var) * ε
+Así los gradientes fluyen sin problemas hacia las capas que predicen μ y log_var.
+(Se predice log(σ²) en vez de σ porque el logaritmo puede tomar cualquier valor
+real positivo o negativo, evitando restricciones de signo y siendo más estable).
+
+Uso en inferencia (reconstrucción y morphing):
+  Durante el entrenamiento se decodifica el punto ruidoso z. Pero al evaluar
+  reconstrucciones y al hacer morphing se usa SIEMPRE z_mean (μ), sin ruido,
+  para obtener resultados deterministas y reproducibles.
+
+3.2 Flujo paso a paso de los tensores (diagrama)
+
+  [ENCODER: encoder_vae]
+  Entrada RGB: (64, 64, 3)
+    -> Conv2D(32,  4x4, s=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (32, 32, 32)
+    -> Conv2D(64,  4x4, s=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (16, 16, 64)
+    -> Conv2D(128, 4x4, s=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (8,  8,  128)
+    -> Conv2D(256, 4x4, s=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (4,  4,  256)
+    -> Flatten()                                                          -> (4096,)
+       ├──> Dense(256, sin L2, name="z_mean")    -> (256,)  [media μ]
+       ├──> Dense(256, sin L2, name="z_log_var") -> (256,)  [log σ²]
+       └──> Sampling(name="z")([z_mean, z_log_var]) -> (256,) [z = μ + σ*ε]
+  Salidas del encoder: [z_mean, z_log_var, z]
+
+  [DECODER: decoder_vae] (100% IDÉNTICO a AE_complex2_VGG)
+  Entrada latente z (o z_mean en inferencia): (256,)
+    -> Dense(4096, no bias) + BatchNorm + LeakyReLU(0.2) + Reshape(4, 4, 256)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(256, 3x3, no bias) + BN + LReLU -> (8,  8,  256)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(128, 3x3, no bias) + BN + LReLU -> (16, 16, 128)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(64,  3x3, no bias) + BN + LReLU -> (32, 32, 64)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(32,  3x3, no bias) + BN + LReLU -> (64, 64, 32)
+    -> Conv2D(3, 3x3, same, activation="sigmoid", name="decoder_output")    -> (64, 64, 3)
+
+  [MODELO DE ENTRENAMIENTO: clase personalizada VAE(keras.Model)]
+  Subclase con train_step y test_step propios para calcular juntas la pérdida
+  de reconstrucción y la KL, registrando 3 métricas: loss, recon_loss y kl_loss.
+  Además se define un wrapper determinista `autoencoder = decoder(encoder(x)[0])`
+  para reutilizar la evaluación de la serie.
+
+3.3 Parámetros del modelo
+- Encoder: 2.789.248 parámetros (2.788.288 entrenables,    960 no entrenables) — 10.64 MB
+- Decoder: 2.044.643 parámetros (2.035.491 entrenables,  9.152 no entrenables) —  7.80 MB
+- Total:   4.833.891 parámetros (4.823.779 entrenables, 10.112 no entrenables) — 18.44 MB
+  (Respecto a AE_complex2_VGG —3.79 M—, el único aumento exacto es +1.048.832
+  parámetros por añadir la segunda cabeza densa `z_log_var` de 4096 -> 256).
+
+3.4 Diferencias respecto a versiones anteriores (AE_complex2_VGG)
+  1. Cabeza del encoder: de 1 Dense(256) con L2(1e-5) a 2 Dense(256) sin L2
+     (`z_mean` y `z_log_var`) + capa personalizada `Sampling`. (La KL sustituye
+     al regularizador L2).
+  2. Pérdida: añade el término de divergencia KL normalizada a la pérdida de
+     reconstrucción L1 + SSIM + VGG.
+  3. Nueva capacidad generativa: por primera vez en la serie el modelo puede
+     GENERAR CARAS NUEVAS muestreando z ~ N(0, I) directamente.
+  4. Morphing: incorpora la comparación entre interpolación lineal e
+     interpolación esférica (SLERP), ya que en 256D una gaussiana concentra su
+     masa en una hiperesfera de radio ≈ sqrt(256) = 16.
+
+
+4. FUNCIÓN DE PÉRDIDA (TIPO ELBO) Y OPTIMIZACIÓN
+--------------------------------------------------------------------------------
+  L_total = L_recon(x, x_hat) + BETA * (D_KL / 12288)
+donde:
+  - L_recon = 0.5 * L1 + 0.5 * (1 - SSIM) + 1e-4 * L_VGG (block1_conv2 y
+    block2_conv2 de VGG16 congelada), idéntica a AE_complex2_VGG.
+  - D_KL = -0.5 * sum_{j=1..256} (1 + log_var_j - mu_j^2 - exp(log_var_j))
+    (en nats por imagen, promediada en el lote).
+  - Normalización por INPUT_DIM = 64*64*3 = 12.288: como L_recon es una media
+    por píxel (~0.1) y D_KL es una suma sobre 256 dimensiones (cientos de nats),
+    dividir por 12.288 pone ambos términos en una escala comparable (estilo
+    beta-VAE normalizado).
+  - Matiz teórico importante: al usar L1+SSIM+VGG en vez de una verosimilitud
+    gaussiana pura (MSE), la pérdida no es un ELBO probabilístico estricto y
+    BETA = 1.0 es un punto de partida empírico sin ajustar.
+- Optimizador: Adam + CosineDecay(1e-3 -> 1e-5 en 30 épocas) + EarlyStopping(6).
+
+
+5. EVALUACIÓN, DIAGNÓSTICO LATENTE Y MORPHING
+--------------------------------------------------------------------------------
+Además de las reconstrucciones y el FID de reconstrucción (1.000 imágenes de
+test), este notebook introduce 3 evaluaciones nuevas específicas de VAE:
+  1. Diagnóstico del espacio latente (sobre las 5.000 caras de val):
+     - KL total y distribución de KL por dimensión (para detectar dimensiones
+       "apagadas" o posterior collapse).
+     - Dimensiones activas: aquellas con Var(mu_j) > 0.01.
+     - Histograma de medias μ frente a N(0, 1) y norma media ||μ|| frente al
+       valor teórico del prior sqrt(256) = 16.00.
+  2. Generación desde el prior: decodificar 1.000 vectores aleatorios z ~ N(0, I)
+     y medir su FID frente a las 1.000 caras reales de referencia.
+  3. Morphing comparando Lineal vs SLERP (par 0 y 1: 182638.jpg -> 182640.jpg):
+     - SLERP recorre el arco de la esfera conservando la norma del vector latente.
+     - GIFs generados (80 fotogramas, 50 ms, 512x512):
+         * gif/fusion_vae1_latent256_linear_morphing.gif
+         * gif/fusion_vae1_latent256_slerp_morphing.gif
+
+
+6. RESULTADOS OBTENIDOS
+--------------------------------------------------------------------------------
+- Entrenamiento (mejor época: 30 de 30, sin EarlyStopping):
+    * train: loss = 0.162391 | recon_loss = 0.1338 | kl_loss = 351.2 nats
+    * val:   loss = 0.162268 | recon_loss = 0.133772 | kl_loss = 350.16 nats
+    * Cero sobreajuste: train y val prácticamente coinciden en todas las métricas
+      (el ruido del muestreo y la KL actúan como regularizadores naturales).
+    * En recon_loss, el VAE tiene un +6% más de error que AE_complex2_VGG
+      (0.1338 vs 0.1262), y visualmente los contornos salen algo más borrosos
+      (precio esperado de regularizar el latente).
+- Diagnóstico del espacio latente (sobre val):
+    * Dimensiones activas: 256 de 256 (100% activas, SIN posterior collapse).
+    * KL total en val: 350.55 nats/imagen (~1.4 nats/dim, de ~3.6 a ~0.3).
+    * Norma media de μ: 14.92 (muy cerca del 16.00 esperado para N(0, I)); el
+      histograma de medias sigue de cerca la gaussiana estándar.
+- FID (1.000 imágenes de test):
+    * FID de reconstrucción: 61.5736 (~61.57) — prácticamente empate con
+      AE_complex2_VGG (61.17, diferencia de +0.40 dentro del ruido).
+    * FID de generación desde el prior N(0, I): 87.4286 (~87.43).
+      Caras nuevas plausibles y variadas (pelo, pose, sexo, expresión), aunque
+      borrosas y con algunos artefactos en ojos/bocas (#3 y #5).
+- Morphing Lineal vs SLERP (par 182638.jpg -> 182640.jpg):
+    * Normas: extremos 16.90 y 14.03; en α = 0.5 la lineal cae a 10.98 (-29%,
+      exactamente el 1/sqrt(2) teórico) mientras SLERP mantiene 15.53.
+    * Visualmente: transición suave y sin ghosting, pero en este único par no
+      se aprecia una mejora clara ni frente a AE_complex2_VGG ni entre lineal y
+      SLERP (SLERP da un punto medio algo más saturado).
+
+
+7. CONCLUSIONES, LIMITACIONES Y SIGUIENTE PASO
+--------------------------------------------------------------------------------
+- Logros principales:
+    1. El VAE consigue un espacio latente regular sin posterior collapse (256/256
+       dimensiones activas) y habilita la generación de caras nuevas (FID 87.43).
+    2. Lo logra prácticamente SIN penalización en FID de reconstrucción (61.57
+       frente a 61.17 de AE_complex2_VGG), pese a un +6% en recon_loss.
+- Limitaciones reconocidas:
+    * Un solo modelo (BETA fijo en 1.0, latente fijo en 256), una sola semilla
+      y evaluación del morphing en un único par fácil/elegido a mano.
+- Siguiente paso: en VAE_complex2.ipynb se barren sistemáticamente la dimensión
+  latente z (16, 32, 64 vs 256), el peso BETA (0.5, 1, 2) y lineal vs SLERP
+  sobre un benchmark fijo y cuantitativo de 24 pares (12 fáciles y 12 difíciles).

@@ -1,0 +1,205 @@
+================================================================================
+RESUMEN DEL NOTEBOOK: AE_complex1.ipynb
+Título: AE Complex 1 — Autoencoder convolucional base y morphing facial
+================================================================================
+
+1. QUÉ SE BUSCA (OBJETIVO Y CONTEXTO)
+--------------------------------------------------------------------------------
+Este notebook es el punto de partida de toda la serie de autoencoders para
+morphing facial sobre imágenes RGB de caras de CelebA preprocesadas a 64x64.
+
+Su objetivo principal no es encontrar desde el primer intento la arquitectura
+óptima, sino construir una base sólida, limpia, reproducible y fácil de entender
+que sirva como referencia para medir qué aporta cada mejora posterior.
+
+En concreto, busca:
+  - Entrenar un autoencoder convolucional determinista capaz de comprimir cada
+    cara RGB (64x64x3 = 12.288 valores) en un vector compacto de 128 números
+    (el espacio latente) y reconstruirla desde él.
+  - Comprobar si al interpolar en línea recta entre los vectores latentes de
+    dos caras distintas y decodificar los puntos intermedios se obtiene una
+    transición visual suave y creíble (morphing facial), evitando la simple
+    mezcla de píxeles (cross-fade) que genera caras dobles o "ghosting".
+  - Establecer el protocolo común de evaluación de toda la serie: reconstrucción
+    en test, cálculo de FID sobre 1.000 imágenes y generación de un GIF.
+
+
+2. CÓMO SE HACE (DATOS, CONFIGURACIÓN Y PIPELINE)
+--------------------------------------------------------------------------------
+- Dataset y particiones fijas (en data/processed/, sin volver a dividir):
+    * train: 60.000 imágenes (64, 64, 3)
+    * val:    5.000 imágenes (64, 64, 3)
+    * test:  10.000 imágenes (64, 64, 3)
+    * Se cargan también attrs.npy (reservado para análisis posteriores) e ids.npy.
+- Normalización: de uint8 [0, 255] a float32 [0.0, 1.0], para coincidir con la
+  activación sigmoide de salida del decoder.
+- Reproducibilidad: semilla fija SEED = 1234 (NumPy y TensorFlow) y selección
+  determinista de muestras. Por defecto TRAIN_MODEL = False para cargar los
+  checkpoints guardados en autoencoders/checkpoints/:
+    * ae_complex1.keras
+    * encoder_complex1.keras
+    * decoder_complex1.keras
+    * ae_complex1_history.json
+- Hiperparámetros principales:
+    * Resolución: 64x64x3 (RGB)
+    * Dimensión latente (LATENT_DIM): 128
+    * Tamaño de lote (BATCH_SIZE): 128
+    * Épocas (EPOCHS): 60
+    * Tamaño de lote para FID (FID_BATCH_SIZE): 32
+
+
+3. ARQUITECTURA EXPLICADA EN DETALLE
+--------------------------------------------------------------------------------
+3.1 ¿Qué es y cómo funciona de forma sencilla?
+Un autoencoder es una red con forma de "reloj de arena" formada por dos redes
+encadenadas:
+  1. ENCODER (compresor): toma una fotografía de una cara (64x64x3 = 12.288
+     números) y la va encogiendo paso a paso hasta resumirla en una lista de
+     solo 128 números (el vector latente z). Para conseguir reconstruir la cara
+     luego con tan pocos datos, la red está obligada a descartar ruido y
+     quedarse con la esencia del rostro: pose, forma de la cara, color de pelo,
+     expresión, iluminación, etc.
+  2. DECODER (reconstructor): recibe únicamente esos 128 números y realiza el
+     camino inverso, ampliando poco a poco el mapa hasta volver a pintar una
+     imagen RGB de 64x64x3.
+
+¿Por qué es convolucional y no totalmente denso (MLP)?
+Porque las imágenes tienen estructura espacial: los píxeles vecinos forman ojos,
+bordes de la nariz, contornos de labios o mechones de pelo. Las convoluciones
+reutilizan filtros pequeños por toda la imagen para detectar patrones locales y,
+al ir reduciendo el tamaño espacial mientras aumentan los filtros, aprenden
+rasgos cada vez más globales y abstractos (de bordes simples en 32x32 a partes
+completas del rostro en 8x8 y 4x4).
+
+3.2 Flujo paso a paso de los tensores (diagrama)
+
+  [ENCODER: encoder_ae]
+  Entrada RGB: (64, 64, 3)
+    -> Conv2D(32,  kernel=4x4, stride=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (32, 32, 32)
+    -> Conv2D(64,  kernel=4x4, stride=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (16, 16, 64)
+    -> Conv2D(128, kernel=4x4, stride=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (8,  8,  128)
+    -> Conv2D(256, kernel=4x4, stride=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (4,  4,  256)
+    -> Flatten()                                                                      -> (4096,)
+    -> Dense(128, kernel_regularizer=L2(1e-5), name="latent_vector")                  -> (128,)  [vector z]
+
+  [DECODER: decoder_ae]
+  Entrada latente z: (128,)
+    -> Dense(4*4*256 = 4096, no bias) + BatchNorm + LeakyReLU(0.2)                    -> (4096,)
+    -> Reshape(4, 4, 256)                                                             -> (4,  4,  256)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(256, 3x3, same, no bias) + BN + LeakyReLU -> (8,  8,  256)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(128, 3x3, same, no bias) + BN + LeakyReLU -> (16, 16, 128)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(64,  3x3, same, no bias) + BN + LeakyReLU -> (32, 32, 64)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(32,  3x3, same, no bias) + BN + LeakyReLU -> (64, 64, 32)
+    -> Conv2D(3, kernel=3x3, same, activation="sigmoid", name="decoder_output")       -> (64, 64, 3)
+
+  [AUTOENCODER COMPLETO]
+  autoencoder(x) = decoder_ae(encoder_ae(x))
+
+3.3 Explicación sencilla de cada decisión arquitectónica
+- Convoluciones con stride=2 en lugar de MaxPooling:
+  En vez de reducir el tamaño con una regla fija (quedarse con el valor máximo
+  en cada bloque 2x2), se deja que la propia convolución 4x4 con salto 2 aprenda
+  qué información espacial conservar al encoger la imagen.
+- BatchNormalization + use_bias=False:
+  Normaliza las activaciones en cada bloque para estabilizar el entrenamiento y
+  permitir que los gradientes fluyan sin explotar ni desvanecerse. Al incluir un
+  desplazamiento propio (beta) en BatchNorm, el bias de la convolución previa es
+  redundante y se desactiva.
+- LeakyReLU (pendiente negativa 0.2) en lugar de ReLU:
+  En ReLU los valores negativos se ponen a 0 y pueden dejar neuronas "muertas"
+  que dejan de aprender. LeakyReLU deja pasar una pequeña pendiente (0.2) en
+  negativo, haciendo el aprendizaje más fluido en arquitecturas generativas.
+- UpSampling2D bilineal + Conv2D(3x3) en lugar de Conv2DTranspose:
+  Las convoluciones transpuestas hacen a la vez el aumento de tamaño y la
+  reconstrucción, lo que a menudo crea artefactos en forma de rejilla ("efecto
+  tablero de ajedrez", con píxeles alternos más claros y oscuros). Separar el
+  agrandado (interpolación bilineal suave) del refinamiento (Conv2D 3x3) evita
+  ese problema.
+- Cuello de botella de 128 dimensiones con regularización L2(1e-5):
+  Supone una ratio de compresión de 12.288 / 128 = 96 valores de entrada por
+  cada coordenada del vector latente. La ligera penalización L2 evita que los
+  pesos que generan z crezcan sin control.
+- Salida final Conv2D(3, 3x3, activation="sigmoid"):
+  Asegura que cada píxel RGB reconstruido quede estrictamente en el rango [0, 1].
+
+3.4 Parámetros del modelo
+- Encoder:     1.216.000 parámetros (1.215.040 entrenables,    960 no entrenables) — 4.64 MB
+- Decoder:     1.520.355 parámetros (1.511.203 entrenables,  9.152 no entrenables) — 5.80 MB
+- Total:       2.736.355 parámetros (2.726.243 entrenables, 10.112 no entrenables) — 10.44 MB
+  (Casi un millón de parámetros —~524k en encoder y ~524k en decoder— está en
+  las capas Dense que conectan el mapa aplanado 4x4x256=4096 con el latente 128).
+
+3.5 Diferencias respecto a versiones más sencillas o anteriores
+Es el primer modelo de la carpeta autoencoders/ (modelo base). Frente a un
+autoencoder clásico puramente denso (MLP) o un AE convolucional básico con
+MaxPooling + Conv2DTranspose + MSE:
+  - Sustituye capas densas sobre píxeles por 4 etapas convolucionales jerárquicas.
+  - Sustituye MaxPooling por convoluciones con stride=2.
+  - Sustituye Conv2DTranspose por UpSampling2D bilineal + Conv2D 3x3 (evita
+    artefactos de ajedrez).
+  - Usa BatchNormalization y LeakyReLU(0.2) en todos los bloques internos.
+  - Sustituye la pérdida MSE habitual por L1 + (1 - SSIM) para preservar bordes.
+
+
+4. FUNCIÓN DE PÉRDIDA, OPTIMIZACIÓN Y ENTRENAMIENTO
+--------------------------------------------------------------------------------
+- Función de pérdida personalizada: ssim_l1_loss
+      L = 0.5 * MAE(y_true, y_pred) + 0.5 * (1 - SSIM(y_true, y_pred))
+  * Por qué no MSE (L2): penaliza cuadráticamente los errores grandes; ante la
+    duda tiende a promediar, borrando altas frecuencias y desenfocando caras.
+  * Por qué L1 + (1 - SSIM): L1 conserva mejor los bordes y colores píxel a
+    píxel, mientras que SSIM evalúa luminancia, contraste y estructura local en
+    ventanas, buscando rostros estructuralmente coherentes sin red preentrenada.
+- Optimizador y callbacks:
+    * Adam con tasa de aprendizaje inicial 1e-3.
+    * ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=3, min_lr=1e-6).
+    * EarlyStopping(monitor="val_loss", patience=6, restore_best_weights=True).
+- Entrenamiento supervisado por identidad: autoencoder.fit(x_train, x_train, ...)
+  validando con (x_val, x_val) durante 60 épocas.
+
+
+5. EVALUACIÓN Y MORPHING
+--------------------------------------------------------------------------------
+- Reconstrucción cualitativa: 5 imágenes aleatorias de test (Original vs
+  Reconstrucción) y curvas de pérdida train vs val.
+- Evaluación cuantitativa con FID (Fréchet Inception Distance, TorchMetrics,
+  InceptionV3 2048 features):
+    * Se reconstruyen las primeras 1.000 caras de test (x_test[:1000]) y se
+      compara su distribución con otras 1.000 caras reales distintas de test
+      (x_test[1000:2000]).
+    * Referencia de escala comentada en el notebook: imágenes aleatorias dan un
+      FID cercano a ~500; cuanto más bajo, más se parece la distribución
+      reconstruida a caras reales.
+- Morphing por interpolación lineal en el espacio latente:
+    * Par evaluado: índices 0 y 1 de test (182638.jpg -> 182640.jpg).
+    * Fórmula: z_alpha = (1 - alpha) * z_A + alpha * z_B, decodificando cada
+      z_alpha con decoder_ae.
+    * Secuencia de 9 pasos + comparación de extremos (A original, A reconstruida,
+      B reconstruida, B original).
+    * GIF generado: gif/fusion_ae1_morphing1.gif (80 fotogramas, 50 ms/frame,
+      reescalados a 512x512 con interpolación bicúbica).
+
+
+6. RESULTADOS OBTENIDOS
+--------------------------------------------------------------------------------
+- Mejor época (según val_loss): 60 de 60 (llegó hasta el final sin detenerse por
+  EarlyStopping).
+- Pérdida de entrenamiento en la mejor época: 0.125117
+- Pérdida de validación (val_loss) en la mejor época: 0.135105
+  (Separación moderada train/val de ~0.010).
+- FID de reconstrucción (1.000 imágenes de test): 72.9363 (~72.94).
+- Salida visual: reconstrucciones reconocibles pero con pérdida notable de
+  detalle fino debido a la fuerte compresión (96:1); transición lineal continua
+  en el GIF, condicionada por la borrosidad de los extremos reconstruidos.
+
+
+7. CONCLUSIONES, INFORMACIÓN IMPORTANTE Y SIGUIENTE PASO
+--------------------------------------------------------------------------------
+- Este modelo cumple su papel como línea base interpretable (FID = 72.94,
+  2.74 M de parámetros).
+- La pregunta inmediata que deja abierta es si el principal cuello de botella
+  está en el tamaño del vector latente (128 dimensiones para comprimir 12.288
+  valores RGB).
+- Siguiente paso: en AE_complex1_latent.ipynb se duplica únicamente el espacio
+  latente de 128 a 256 manteniendo intacta la arquitectura convolucional para
+  comprobar cuánto mejora la reconstrucción.

@@ -1,0 +1,167 @@
+================================================================================
+RESUMEN DEL NOTEBOOK: mejora3.ipynb
+Título: Mejora 3 — Self-Attention global en 8x8 sobre Spatial Bottleneck
+================================================================================
+
+1. QUÉ SE BUSCA (OBJETIVO E HIPÓTESIS)
+--------------------------------------------------------------------------------
+Este notebook completa la comparativa de mecanismos de atención del Bloque 2
+(punto 2.2 de `explicacion_mejoras.ipynb`). Parte exactamente del mismo baseline
+que `mejora2.ipynb` —el autoencoder con cuello de botella espacial `4x4x16` de
+`mejora1.ipynb`— y, en lugar de usar CBAM (atención local), inserta bloques de
+**SELF-ATTENTION GLOBAL** (estilo Transformer / SAGAN) en la resolución `8x8`
+tanto del encoder como del decoder.
+
+Hipótesis:
+  A diferencia de las convoluciones 3x3 o de CBAM (kernel 7x7), la autoatención
+  conecta cualquier región de la cara con cualquier otra en un solo paso. Esto
+  debería ayudar a coordinar la simetría facial (ojo izquierdo con ojo derecho,
+  orejas, patillas de gafas) y la iluminación global, mejorando reconstrucción y
+  morphing sin disparar el coste al aplicarla únicamente en `8x8`.
+
+
+2. CÓMO SE HACE (DATOS Y CONFIGURACIÓN CONTROLADA)
+--------------------------------------------------------------------------------
+Todo se mantiene igual que en `mejora1.ipynb` y `mejora2.ipynb` para comparar
+de forma limpia:
+  - Datos: data/processed/ RGB 64x64x3 en [0, 1] (60k train, 5k val, 10k test).
+  - Hiperparámetros: SEED = 1234 | LATENT_SHAPE = (4, 4, 16) (256 valores) |
+    BATCH_SIZE = 128 | EPOCHS = 30.
+  - Pérdida: `0.5 * L1 + 0.5 * (1 - SSIM) + 1e-4 * VGG16` + Adam + CosineDecay
+    (1e-3 -> 1e-5) + EarlyStopping(6).
+  - Checkpoints en mejoras_autoencoders/checkpoints/ bajo
+    mejora3_spatial_selfattn256:
+      * mejora3_spatial_selfattn256.keras
+      * encoder_mejora3_spatial_selfattn256.keras
+      * decoder_mejora3_spatial_selfattn256.keras
+      * mejora3_spatial_selfattn256_history.json
+    (Requiere registrar `SelfAttention2D` en `custom_objects` al cargar).
+  - Entrenado en Apple M5 (Metal GPU), ~205-228 s/época.
+
+
+3. ARQUITECTURA EXPLICADA EN DETALLE
+--------------------------------------------------------------------------------
+3.1 ¿Qué es Self-Attention 2D y cómo funciona de forma sencilla?
+Imagina el mapa de características de resolución `8x8` como un tablero de 64
+casillas ("tokens"), donde cada casilla contiene un vector de C canales (128 en
+el encoder, 256 en el decoder).
+
+La capa personalizada `SelfAttention2D` (estilo SAGAN / Transformer de una
+cabeza con cuellos de botella en canales) hace lo siguiente:
+  1. Proyecta las 64 casillas mediante tres convoluciones `1x1` (sin bias) en
+     tres representaciones:
+       - Queries (Q): C/8 canales ("¿qué estoy buscando?")
+       - Keys    (K): C/8 canales ("¿qué información ofrezco?")
+       - Values  (V): C/2 canales ("contenido que compartiré si encajamos")
+  2. Aplana el tablero 8x8 en una secuencia de 64 tokens y calcula la similitud
+     de cada casilla contra las 64 casillas:
+       attention = softmax( (Q · K^T) / sqrt(d_k) )  -> matriz de 64 x 64
+     Así, si la casilla del ojo izquierdo detecta unas gafas, puede dar peso
+     alto a la casilla del ojo derecho aunque estén lejos en píxeles.
+  3. Combina los Values ponderados por esa matriz (`attention · V`), devuelve
+     la secuencia a la cuadrícula `8x8` y proyecta de vuelta a C canales con
+     una convolución `1x1` (`out_conv`).
+  4. TRUCO DE ESTABILIDAD SAGAN (escalar gamma = 0):
+       salida = entrada + gamma * out
+     `gamma` es un único número entrenable inicializado a `0`. Gracias a esto,
+     en la época 1 la red arranca comportándose EXACTAMENTE igual que `mejora1`
+     y va "abriendo el grifo" de la atención global poco a poco conforme resulta
+     útil, evitando artefactos e inestabilidades al inicio.
+
+¿Por qué SOLO en `8x8` y no en `32x32` o `64x64`?
+  Porque el coste en memoria y cómputo de `Q · K^T` escala cuadráticamente con
+  el número de píxeles: O((H·W)²). En `8x8` son 64 tokens (matriz `64x64` =
+  4.096 entradas, rapidísimo); en `32x32` sería `1024x1024` y en `64x64` sería
+  `4096x4096` (más de 16 millones de entradas por imagen).
+
+3.2 Flujo paso a paso de los tensores (diagrama)
+
+  [ENCODER: encoder_ae]
+  Entrada RGB: (64, 64, 3)
+    -> Conv2D(32,  4x4, s=2) + BN + LeakyReLU(0.2)                          -> (32, 32, 32)
+    -> Conv2D(64,  4x4, s=2) + BN + LeakyReLU(0.2)                          -> (16, 16, 64)
+    -> Conv2D(128, 4x4, s=2) + BN + LeakyReLU(0.2)
+       -> SelfAttention2D(key_div=8, val_div=2, name="self_attn_enc_8x8")   -> (8,  8,  128)  [NUEVO]
+    -> Conv2D(256, 4x4, s=2) + BN + LeakyReLU(0.2)                          -> (4,  4,  256)
+    -> Conv2D(16,  1x1, same, L2=1e-5, name="latent_spatial")               -> (4,  4,  16)
+
+  [DECODER: decoder_ae]
+  Entrada latente espacial z: (4, 4, 16)
+    -> Conv2D(256, 1x1, no bias) + BN + LeakyReLU(0.2)                      -> (4,  4,  256)
+    -> UpSampling2D(2x2, bilineal) + Conv2D(256, 3x3) + BN + LReLU
+       -> SelfAttention2D(key_div=8, val_div=2, name="self_attn_dec_8x8")   -> (8,  8,  256)  [NUEVO]
+    -> UpSampling2D(2x2, bilineal) + Conv2D(128, 3x3) + BN + LReLU          -> (16, 16, 128)
+    -> UpSampling2D(2x2, bilineal) + Conv2D(64,  3x3) + BN + LReLU          -> (32, 32, 64)
+    -> UpSampling2D(2x2, bilineal) + Conv2D(32,  3x3) + BN + LReLU          -> (64, 64, 32)
+    -> Conv2D(3, 3x3, same, activation="sigmoid", name="decoder_output")    -> (64, 64, 3)
+
+3.3 Parámetros del modelo (matiz importante de Keras summary)
+- En `summary()` antes del primer paso real se muestran 1.680.501 parámetros
+  (encoder 695.697, decoder 984.804) porque las subcapas `Conv2D(1x1)` dentro
+  de `SelfAttention2D` se crean en `build()` y se construyen de forma perezosa
+  en la primera llamada (por eso en `summary()` solo aparecía `gamma` = 1 param).
+- Una vez construidas todas las subcapas Q, K, V y O al entrenar:
+    * `self_attn_enc_8x8` (C=128, key=16, val=64):  20.481 parámetros.
+    * `self_attn_dec_8x8` (C=256, key=32, val=128): 81.921 parámetros.
+    * Total real construido: ≈ 1.782.901 parámetros (~1.78 M, solo +6.1% frente
+      a `mejora1` y menos de la mitad de los 3.79 M de `AE_complex2_VGG`).
+
+3.4 Diferencias respecto a versiones anteriores
+  - Frente a `mejora1`: misma base `4x4x16` + dos bloques `SelfAttention2D` en
+    `8x8` (uno al final del encoder antes de 4x4, otro al inicio del decoder).
+  - Frente a `mejora2` (CBAM): reemplaza la atención local de canal+espacio en
+    `16x16` y `8x8` por atención global QKV todos-contra-todos solo en `8x8`.
+
+
+4. FUNCIÓN DE PÉRDIDA Y OPTIMIZACIÓN
+--------------------------------------------------------------------------------
+Idénticas a `mejora1` y `mejora2`:
+  - Pérdida: `0.5 * L1 + 0.5 * (1 - SSIM) + 1e-4 * VGG16`.
+  - Optimizador: Adam + CosineDecay(1e-3 -> 1e-5 en 30 épocas) + EarlyStopping(6).
+
+
+5. EVALUACIÓN Y MORPHING
+--------------------------------------------------------------------------------
+- 5 reconstrucciones de test y curvas train/val.
+- FID de reconstrucción (1.000 de test vs 1.000 reales distintas).
+- Morphing lineal sobre el par 0 y 1 (`182638.jpg` -> `182640.jpg`), 9 pasos +
+  extremos.
+- GIF generado: `gif/fusion_mejora3_selfattn256_morphing.gif` (80 fotogramas,
+  50 ms, 512x512).
+
+
+6. RESULTADOS OBTENIDOS
+--------------------------------------------------------------------------------
+- Mejor época: 30 de 30.
+- Loss entrenamiento: 0.120285 | Val loss: 0.122214 (baja solo un 0.8% respecto
+  a `mejora1` [0.1232] y queda por detrás de `mejora2` [0.1169]).
+- FID de reconstrucción (1.000 imágenes): 60.5282 (~60.53), mejorando 1.00 punto
+  respecto a `mejora1` (61.52) y prácticamente empatado con `mejora2` (60.37;
+  diferencia de 0.16 pts, indistinguible del ruido).
+- Resultados posteriores en la comparativa común de 24 pares (`comparativa_morphing`
+  resumida en `explicacion_mejoras`): FID de fotogramas = 102.1, identidad en
+  extremos = 0.610, identidad en punto medio = 0.306 (muy parecido a
+  `AE_complex2_VGG` [98.8 / 0.632 / 0.325] y `mejora1` [101.8 / 0.588 / 0.288]).
+
+Tabla comparativa del Bloque 2:
+  Modelo                | Atención            | val_loss | FID recon
+  ----------------------|---------------------|----------|----------
+  AE_complex2_VGG       | Ninguna (latente 1D)|  0.1262  |  61.17
+  mejora1 (Spatial)     | Ninguna (4x4x16)    |  0.1232  |  61.52
+  mejora2 (+ CBAM)      | Local 16x16 y 8x8   |  0.1169  |  60.37
+  mejora3 (+ Self-Attn) | Global QKV en 8x8   |  0.1222  |  60.53
+
+
+7. CONCLUSIONES, LIMITACIONES Y SIGUIENTE PASO
+--------------------------------------------------------------------------------
+- Valoración honesta: Self-Attention en `8x8` entrena de forma estable y no
+  empeora nada, pero la mejora de 1.0 punto de FID y 0.8% en `val_loss` es tan
+  pequeña que no se puede distinguir con seguridad del ruido de la métrica.
+  Además, no se comprobó explícitamente cuánto se alejó el escalar `gamma` de 0.
+- Conclusión del Bloque 2 completo (`mejora1` a `mejora3`): mejorar solo la
+  arquitectura del autoencoder determinista (latente espacial, CBAM o
+  Self-Attention) permite reducir mucho los parámetros, pero NO logra romper el
+  techo de FID ≈ 60-61 ni eliminar la borrosidad intrínseca de las pérdidas de
+  reconstrucción.
+- Siguiente paso: pasar al Bloque 5 (`mejora4.ipynb`), introduciendo un
+  discriminador adversario (VAE-GAN) para atacar directamente la borrosidad.

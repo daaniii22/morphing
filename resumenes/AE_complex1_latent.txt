@@ -1,0 +1,157 @@
+================================================================================
+RESUMEN DEL NOTEBOOK: AE_complex1_latent.ipynb
+Título: AE Complex 1 latent — Ampliando el cuello de botella a 256 dimensiones
+================================================================================
+
+1. QUÉ SE BUSCA (OBJETIVO E HIPÓTESIS)
+--------------------------------------------------------------------------------
+Este notebook es el primer experimento controlado tras la línea base
+AE_complex1.ipynb (que obtuvo un FID de reconstrucción de 72.94 con un latente
+de 128 dimensiones).
+
+La pregunta científica concreta es:
+  "¿El cuello de botella de 128 dimensiones nos está limitando a la hora de
+   guardar la identidad, la textura y la geometría de cada rostro?"
+
+Hipótesis:
+  Si mantenemos exactamente la misma arquitectura convolucional, los mismos
+  datos RGB de 64x64 y la misma función de pérdida, y únicamente duplicamos la
+  dimensión del espacio latente de 128 a 256, el FID y la pérdida de validación
+  deberían bajar de forma apreciable. Si ocurre, confirmaremos que el tamaño
+  del latente era un cuello de botella real.
+
+
+2. CÓMO SE HACE (DATOS, CONFIGURACIÓN Y CAMBIOS DE ENTRENAMIENTO)
+--------------------------------------------------------------------------------
+- Datos: exactamente las mismas particiones de data/processed/ que AE_complex1:
+    * train: 60.000 | val: 5.000 | test: 10.000 (RGB 64x64x3 en float32 [0, 1]).
+- Semilla y reproducibilidad: SEED = 1234, TRAIN_MODEL = False por defecto.
+- Checkpoints guardados en autoencoders/checkpoints/ bajo el prefijo
+  ae_complex1_latent256:
+    * ae_complex1_latent256.keras
+    * encoder_complex1_latent256.keras
+    * decoder_complex1_latent256.keras
+    * ae_complex1_latent256_history.json
+- Hiperparámetros:
+    * LATENT_DIM = 256 (antes 128)
+    * EPOCHS = 30 (antes 60)
+    * BATCH_SIZE = 128 (igual)
+    * Planificador de learning rate: CosineDecay de 1e-3 a 1e-5 (antes
+      ReduceLROnPlateau).
+
+
+3. ARQUITECTURA EXPLICADA EN DETALLE
+--------------------------------------------------------------------------------
+3.1 ¿Qué es y cómo funciona de forma sencilla?
+La estructura general es idéntica a la de AE_complex1: un autoencoder
+convolucional en "reloj de arena" con un encoder que comprime la cara en 4
+etapas y un decoder simétrico que la reconstruye en 4 etapas.
+
+La diferencia está en la "cintura" del reloj de arena (el cuello de botella):
+en vez de obligar a la red a resumir toda una cara de 12.288 valores en 128
+números, ahora le damos 256 números.
+  - En AE_complex1:        12.288 / 128 = 96 valores de imagen por coordenada.
+  - En AE_complex1_latent: 12.288 / 256 = 48 valores de imagen por coordenada.
+
+Es decir, la compresión se relaja a la mitad, permitiendo que el vector latente
+almacene más detalles de rasgos faciales, contornos y textura sin modificar la
+profundidad ni el número de filtros de las capas convolucionales.
+
+3.2 Flujo paso a paso de los tensores (diagrama)
+
+  [ENCODER: encoder_ae]
+  Entrada RGB: (64, 64, 3)
+    -> Conv2D(32,  4x4, stride=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (32, 32, 32)
+    -> Conv2D(64,  4x4, stride=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (16, 16, 64)
+    -> Conv2D(128, 4x4, stride=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (8,  8,  128)
+    -> Conv2D(256, 4x4, stride=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (4,  4,  256)
+    -> Flatten()                                                              -> (4096,)
+    -> Dense(256, kernel_regularizer=L2(1e-5), name="latent_vector")          -> (256,)  [CAMBIO]
+
+  [DECODER: decoder_ae]
+  Entrada latente z: (256,)  [CAMBIO]
+    -> Dense(4*4*256 = 4096, no bias) + BatchNorm + LeakyReLU(0.2)            -> (4096,)
+    -> Reshape(4, 4, 256)                                                     -> (4,  4,  256)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(256, 3x3, no bias) + BN + LReLU   -> (8,  8,  256)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(128, 3x3, no bias) + BN + LReLU   -> (16, 16, 128)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(64,  3x3, no bias) + BN + LReLU   -> (32, 32, 64)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(32,  3x3, no bias) + BN + LReLU   -> (64, 64, 32)
+    -> Conv2D(3, 3x3, same, activation="sigmoid", name="decoder_output")      -> (64, 64, 3)
+
+3.3 Parámetros del modelo y comparación con AE_complex1
+- Encoder: 1.740.416 parámetros (1.739.456 entrenables,    960 no entrenables) — 6.64 MB
+- Decoder: 2.044.643 parámetros (2.035.491 entrenables,  9.152 no entrenables) — 7.80 MB
+- Total:   3.785.059 parámetros (3.774.947 entrenables, 10.112 no entrenables) — 14.44 MB
+
+Frente a los 2.736.355 parámetros de AE_complex1, se añaden exactamente
+1.048.704 parámetros (+38.3%), TODOS concentrados en las dos capas densas que
+rodean el cuello de botella:
+  - En el encoder: Dense(4096 -> 256) pasa de 524.416 a 1.048.832 parámetros.
+  - En el decoder: Dense(256 -> 4096) pasa de 524.288 a 1.048.576 parámetros.
+  - Todas las capas convolucionales tienen exactamente los mismos parámetros y
+    el mismo coste de cómputo que en AE_complex1.
+
+3.4 Diferencias respecto a la versión anterior (AE_complex1)
+  1. Arquitectura: ÚNICO cambio en la dimensión latente (128 -> 256), lo que
+     duplica los pesos de la capa Dense final del encoder y la inicial del
+     decoder. Todo el tronco convolucional es idéntico.
+  2. Épocas: se reduce el presupuesto de 60 a 30 épocas.
+  3. Schedule de learning rate: se cambia ReduceLROnPlateau por CosineDecay
+     suave de 1e-3 a 1e-5 durante las 30 épocas. Como se entrena la mitad de
+     épocas, este cambio no favorece por tiempo a la variante; por eso la gran
+     mejora observada se atribuye al espacio latente más amplio.
+  4. Pérdida: se mantiene idéntica (0.5 * L1 + 0.5 * (1 - SSIM)).
+
+
+4. FUNCIÓN DE PÉRDIDA Y OPTIMIZACIÓN
+--------------------------------------------------------------------------------
+- Pérdida: ssim_l1_loss = 0.5 * L1 + 0.5 * (1 - SSIM) (idéntica a AE_complex1).
+- Optimizador: Adam con CosineDecay:
+    * initial_learning_rate = 1e-3
+    * min_learning_rate = 1e-5 (alpha = 0.01)
+    * decay_steps = ceil(60000 / 128) * 30 = 469 * 30 = 14.070 pasos
+  El CosineDecay reduce la tasa de aprendizaje de forma continua para asegurar
+  un ajuste fino al final de las 30 épocas sin depender de estancamientos.
+- Callback: EarlyStopping(monitor="val_loss", patience=6, restore_best_weights=True).
+
+
+5. EVALUACIÓN Y MORPHING
+--------------------------------------------------------------------------------
+- Mismo protocolo que AE_complex1:
+    * 5 reconstrucciones de test y curva train vs val.
+    * FID sobre 1.000 reconstrucciones de test frente a 1.000 reales distintas.
+    * Morphing por interpolación lineal en z sobre el mismo par (índices 0 y 1:
+      182638.jpg -> 182640.jpg), 9 pasos + extremos.
+    * GIF generado: gif/fusion_ae1_latent256_morphing.gif (80 fotogramas,
+      50 ms, 512x512).
+
+
+6. RESULTADOS OBTENIDOS
+--------------------------------------------------------------------------------
+- Mejor época: 30 de 30 (la pérdida seguía bajando al terminar; había aún algo
+  de margen con más épocas).
+- Loss de entrenamiento: 0.103345 (en AE_complex1 fue 0.125117)
+- Val loss:              0.107708 (en AE_complex1 fue 0.135105)
+  * Brecha train/val muy pequeña (0.1033 vs 0.1077): sin sobreajuste relevante.
+- FID de reconstrucción (1.000 imágenes de test): 63.6498 (~63.65).
+
+Comparativa directa con la versión anterior:
+  Modelo              | Latente | Épocas | val_loss | FID recon
+  --------------------|---------|--------|----------|----------
+  AE_complex1         |   128   |   60   |  0.1351  |  72.94
+  AE_complex1_latent  |   256   |   30   |  0.1077  |  63.65  (-9.29 pts)
+
+
+7. CONCLUSIONES, LIMITACIONES Y SIGUIENTE PASO
+--------------------------------------------------------------------------------
+- Confirmación de hipótesis: duplicar el latente a 256 baja el FID en casi 9.3
+  puntos y reduce claramente la val_loss incluso entrenando la mitad de épocas.
+  Con 128 dimensiones el cuello de botella era una limitación real.
+- Límites del enfoque: un FID de 63.65 indica que todavía se pierde detalle.
+  Seguir subiendo el latente indefinidamente tiene rendimientos decrecientes,
+  reduce la compresión y hace el espacio latente más disperso ("sparse"), lo que
+  puede perjudicar la suavidad del morphing.
+- Este diseño (tronco convolucional base + latente 256) se convierte en la
+  arquitectura de referencia para gran parte de los notebooks posteriores.
+- Siguiente paso: en AE_complex2.ipynb se prueba si añadir bloques residuales
+  dentro del encoder y del decoder permite aprovechar mejor este latente de 256.

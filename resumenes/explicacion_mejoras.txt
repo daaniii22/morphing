@@ -1,0 +1,178 @@
+================================================================================
+RESUMEN DEL NOTEBOOK: explicacion_mejoras.ipynb
+Título: Mejoras y hoja de ruta de los autoencoders (Mapa estratégico de 8 bloques)
+================================================================================
+
+1. QUÉ SE BUSCA (OBJETIVO Y FUNCIÓN DEL DOCUMENTO)
+--------------------------------------------------------------------------------
+A diferencia del resto de notebooks de código, explicacion_mejoras.ipynb es un
+DOCUMENTO DE SÍNTESIS Y HOJA DE RUTA (21 celdas Markdown, sin código ejecutable)
+que sirve como puente entre la serie inicial de `autoencoders/` y las mejoras
+avanzadas de `mejoras_autoencoders/` y `evaluacion/`.
+
+Su objetivo doble es:
+  1. Recapitular de forma ordenada qué se ha aprendido en toda la serie previa
+     (`AE_complex1` a `VAE_complex2`) y centralizar los resultados de los
+     experimentos posteriores (`mejora1`-`mejora4`, `diffusion_generator`,
+     `comparativa_morphing` y `direcciones_semanticas`).
+  2. Definir una hoja de ruta realista y justificada —no mejorar por "fuerza
+     bruta" escalando resolución y cómputo sin criterio— para atacar los dos
+     grandes problemas pendientes:
+       * La BORROSIDAD de las reconstrucciones (superar el suelo de FID ≈ 61-63).
+       * La NATURALIDAD y COHERENCIA de las transiciones en el morphing facial.
+
+
+2. CÓMO SE ESTRUCTURA (LOS 8 BLOQUES ESTRATÉGICOS)
+--------------------------------------------------------------------------------
+El documento clasifica todas las familias posibles de mejora en 8 grandes
+bloques, explicando en lenguaje claro qué son, cómo funcionan, cuáles se
+implementan, cuáles se descartan por tiempo/complejidad y qué resultados dieron:
+
+  Bloque | Enfoque                              | Estado en la hoja de ruta
+  -------|--------------------------------------|--------------------------------------
+    1    | Evolución de la función de pérdida   | Ya tratado en la serie (cerrado)
+    2    | Mejoras en la arquitectura base      | Prioridad inmediata (mejora1, 2 y 3)
+    3    | Regularización y topología latente   | Descartado por tiempo (avance s/ VAE)
+    4    | Entrenamiento directo p/ interpolar  | Descartado por complejidad (tipo GAN)
+    5    | Arquitecturas híbridas AE/VAE + GAN  | Explorado en mejora4 (resultado mixto)
+    6    | GANs puras e inversión latente       | No abordado (cubierto por mejora4)
+    7    | Modelos de difusión                  | Explorado en diffusion_generator
+    8    | Matemáticas de la trayectoria        | Ya probado (LERP vs SLERP, cerrado)
+
+
+3. ARQUITECTURAS Y CONCEPTOS EXPLICADOS DE FORMA SENCILLA
+--------------------------------------------------------------------------------
+Este notebook explica con mucha claridad las distintas arquitecturas y
+mecanismos candidatos, comparándolos directamente con el autoencoder base
+(`AE_complex2_VGG`, que aplanaba `4x4x256` -> `Dense(256)` y decodificaba con
+`Dense(4096)`):
+
+3.1 Bloque 1 — Evolución de la pérdida (Loss Engineering)
+  - Repaso del recorrido ya hecho: MSE (emborrona) -> MAE (L1) -> L1 + (1-SSIM)
+    -> L1 + (1-SSIM) + VGG16 temprana.
+  - Vías futuras identificadas (no entrenadas): pérdidas perceptuales faciales
+    (en lugar de ImageNet), pérdida de identidad facial (usando un modelo como
+    FaceNet, que aquí se incorpora como métrica en `comparativa_morphing`) y
+    pérdidas en frecuencia (Fourier) para proteger altas frecuencias.
+
+3.2 Bloque 2 — Mejoras en la arquitectura base (implementadas en mejora1-3)
+  a) Cuello de botella espacial (Spatial Bottleneck — `mejora1.ipynb`):
+     - Problema de la versión anterior: `Flatten()` + `Dense(256)` rompe la
+       cuadrícula 2D de la imagen, conecta cada píxel con toda la cara (ej. ojo
+       izquierdo con barbilla) y consume ~2.1 millones de parámetros solo entre
+       las dos capas densas del cuello de botella.
+     - Solución: sustituir `Flatten + Dense` por una convolución 1x1 de 16
+       filtros sobre `4x4x256`, obteniendo un latente tridimensional `(4, 4, 16)`
+       que sigue teniendo exactamente 256 valores, conserva la geometría 2D y
+       reduce los parámetros del cuello de botella de ~2.1 M a ~8.200 (igual que
+       las convs 1x1 de ResNet e Inception, pero además con sesgo espacial).
+     - Matiz crítico documentado: tras 4 bajadas con stride=2, cada celda 4x4 ya
+       tiene un campo receptivo de ~46x46 píxeles (sobre 64x64), así que no es
+       puramente local.
+  b) Atención espacial — CBAM vs Self-Attention (`mejora2.ipynb` y `mejora3.ipynb`):
+     - Problema de las CNN puras: una conv 3x3 solo ve píxeles vecinos y puede
+       dibujar media gafa o un ojo distinto al otro al hacer morphing.
+     - CBAM (Convolutional Block Attention Module — `mejora2`): puramente
+       convolucional y muy barato. Aplica (1) atención de canal (Global Avg/Max
+       Pool -> decide QUÉ filtros importan) y (2) atención espacial (conv 7x7 +
+       sigmoid -> mapa de calor 2D que apaga el fondo y resalta el rostro).
+     - Self-Attention estilo Transformer (`mejora3`): mecanismo QKV sobre la
+       resolución 8x8 (64 "tokens" -> matriz 64x64). Conecta cualquier zona con
+       cualquier otra en un paso, permitiendo coordinar simetría global (ambos
+       ojos, orejas, gafas). Coste cuadrático O((H·W)²), asumible en 8x8.
+
+3.3 Bloque 3 — Regularización y topología latente (teoría, no implementado)
+  - WAE-MMD (Wasserstein Autoencoder con MMD): mantiene el encoder determinista
+    (sin la borrosidad por ruido individual del VAE), pero alinea la nube global
+    del batch con N(0, I) mediante un kernel Inverse Multiquadratics.
+  - Beta-VAE con Cyclical KL Annealing: sube β cíclicamente desde 0 para evitar
+    posterior collapse (no hizo falta porque en `VAE_complex2` el 100% de las
+    dimensiones quedaron activas).
+  - Hiperesfera L2-normalizada: proyecta todos los latentes a radio fijo R para
+    que SLERP sea exacto sobre la esfera.
+
+3.4 Bloque 4 — Entrenamiento directo para interpolación (teoría, descartado)
+  - Problema conceptual: un AE clásico NUNCA ve vectores interpolados durante el
+    entrenamiento.
+  - ACAI (Adversarially Constrained Autoencoder Interpolation): añade un Crítico
+    que predice el α de una cara interpolada mientras el AE intenta engañarlo
+    para que prediga α = 0 (complejidad adversaria similar a GAN).
+  - Consistencia cíclica en el latente (||E(D(z_α)) - z_α||_1) y supervisión con
+    atributos (`attrs.npy`), cuya versión barata "a posteriori" sin reentrenar
+    es el experimento E (`direcciones_semanticas`).
+
+3.5 Bloques 5 y 6 — Híbridos AE/VAE + GAN (`mejora4`) y GANs puras
+  - VAE-GAN (`mejora4`): añade un discriminador PatchGAN (cuadrícula 8x8) al
+    final del decoder del VAE para castigar la borrosidad y forzar texturas
+    nítidas. También se mencionan AAE (discriminador en el espacio latente) y
+    Feature Matching Loss.
+  - Bloque 6 (GANs puras + GAN Inversion): entrenar una StyleGAN/ProGAN y luego
+    proyectar fotos reales al espacio latente mediante optimización o encoders
+    externos (pSp, e4e). No abordado aparte.
+
+3.6 Bloque 7 — Modelos de difusión (`diffusion_generator`)
+  - Se explican DiffAE (encoder semántico + decoder de difusión) y Latent
+    Diffusion Models (difusión en el espacio latente de 256D).
+  - Lo implementado en `diffusion_generator.ipynb` es un DDPM/DDIM directo con
+    U-Net (T = 1000, cosine schedule) en 64x64, usando inversión DDIM + SLERP
+    en el ruido latente x_T para hacer morphing.
+
+3.7 Bloque 8 — Matemáticas de la trayectoria (cerrado)
+  - LERP vs SLERP (ya probado exhaustivamente), caminos geodésicos riemannianos
+    y flujo óptico híbrido (deformación geométrica + transición latente).
+
+
+4. SÍNTESIS DE RESULTADOS Y EVALUACIÓN COMÚN (EXPS. D Y E)
+--------------------------------------------------------------------------------
+El notebook recoge las tablas comparativas clave de toda la investigación:
+
+4.1 Resultados de mejora4 (VAE-GAN, 10 épocas, lote 64, con control adv=0):
+  Modelo                  | FID recon | FID prior | FID fotogr. | Ident. medio
+  ------------------------|-----------|-----------|-------------|-------------
+  VAE partida (VAE_c1)    |   61.57   |   87.39   |    99.18    |    0.321
+  Control (ADV_WEIGHT=0)  |   61.99   |   86.64   |    98.32    |    0.323
+  VAE-GAN (ADV_WEIGHT=.02)|   66.26   |   82.02   |   102.90    |    0.292
+  -> Solo mejora la generación desde el prior (-4.6 pts); empeora reconstrucción,
+     MSE (+26%), FID de fotogramas e identidad.
+
+4.2 Resultados de difusión (`diffusion_generator`, 70 épocas, L4 >2 h):
+  - FID caras nuevas (1k): 37.24 (mucho mejor que los 82-87 de los VAE; suelo
+    real val vs test = 21.77).
+  - FID reconstrucción (1k): 83.20 (peor que los ~61-62 de los AE/VAE, atribuido
+    a infraentrenamiento). No incluido aún en la comparativa de 24 pares.
+
+4.3 Experimento D — Comparativa común de morphing (24 pares, interpolación lineal,
+    con FaceNet para curva de identidad):
+  Método                                   | FID fotogr. | Id. extr. | Id. medio
+  -----------------------------------------|-------------|-----------|----------
+  Mezcla directa (cross-fade)              |    71.1     |   1.000   |   0.471
+  Transporte óptimo (Sinkhorn)             |    77.6     |   1.000   |   0.310
+  AE_complex2_VGG / mejora1 / mejora3      | 98.8/101.8/102.1 | .632/.588/.610 | .325/.288/.306
+  VAE_complex1 (control / VAE-GAN mejora4) | 99.2 (98.3/102.9)| .603 (.609/.567)| .321 (.323/.292)
+  VAE_complex2 (z=64 / z=32)               | 120.8 / 122.0 | .405/.333 | .240/.154
+  - Los métodos clásicos ganan en FID de fotogramas y en extremos, pero dejan
+    doble exposición / rasgos duplicados y no tienen espacio latente ni generan.
+  - Entre modelos neuronales, `mejora1` y `mejora3` no superan a `AE_complex2_VGG`
+    ni a `VAE_complex1` en morphing; bajar z en `VAE_complex2` hunde la identidad.
+  - AVISO CRÍTICO sobre `mejora2`: sus checkpoints guardados reconstruyen mucho
+    peor en la comparativa (MSE ≈ 0.018, SSIM ≈ 0.64, FID fotogramas = 133.5) y
+    se marcan como NO FIABLES pendientes de verificar que sean los pesos buenos.
+
+4.4 Experimento E — Direcciones semánticas (edición en espacio latente VAE):
+  - Evaluado en `vae_complex2_z32_b1` y `vae_complex1_latent256` (200 fotos):
+    * `Smiling` funciona muy bien (probabilidad 0.946 / 0.876, identidad 0.85-0.87).
+    * `Male` y `Heavy_Makeup` funcionan a medias y están fuertemente
+      correlacionados (coseno -0.94), arrastrándose mutuamente y perdiendo identidad.
+    * `Eyeglasses` y `Blond_Hair` apenas funcionan (+0.01/+0.03 y +0.15).
+    * El latente grande (256) separa mejor los atributos (AUC 0.93-0.98 vs 0.81-0.95).
+
+
+5. CONCLUSIONES Y REFLEXIÓN METODOLÓGICA
+--------------------------------------------------------------------------------
+- Que una técnica (como bloques residuales, CBAM, Self-Attention o VAE-GAN) no
+  haya mejorado el suelo de FID aquí no significa que sea "mala" en general,
+  sino que a 64x64, con este presupuesto de datos y 10-30 épocas, su margen es
+  limitado o requiere mayor ajuste.
+- Próximos pasos abiertos: medir variabilidad con varias semillas, evaluar el
+  ghosting explícitamente, entrenar más el modelo de difusión y añadir sus
+  morphings sobre los 24 pares fijos a `comparativa_morphing`.

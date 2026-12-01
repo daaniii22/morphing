@@ -1,0 +1,164 @@
+================================================================================
+RESUMEN DEL NOTEBOOK: mejora1.ipynb
+Título: Mejora 1 — Cuello de botella espacial (Spatial Bottleneck 4x4x16)
+================================================================================
+
+1. QUÉ SE BUSCA (OBJETIVO E HIPÓTESIS)
+--------------------------------------------------------------------------------
+Este notebook implementa el primer experimento del Bloque 2 de la hoja de ruta
+(`explicacion_mejoras.ipynb`, punto 2.1): sustituir el cuello de botella denso
+plano por un CUELLO DE BOTELLA ESPACIAL (*Spatial Bottleneck*).
+
+Es un experimento controlado de una sola variable respecto al mejor autoencoder
+determinista en color de la serie anterior (`AE_complex2_VGG`, FID = 61.17):
+  - Se mantienen exactamente igual los datos RGB 64x64, la pérdida
+    `L1 + (1 - SSIM) + VGG16`, la semilla (1234), el `CosineDecay` y 30 épocas.
+  - Lo ÚNICO que cambia es cómo se comprime el mapa final `4x4x256` del encoder
+    al espacio latente de 256 valores y cómo se vuelve a expandir en el decoder.
+
+Hipótesis:
+  1. Reducir drásticamente el tamaño del modelo eliminando más de 2 millones de
+     parámetros concentrados en las dos capas `Dense` del cuello de botella.
+  2. Conservar la cuadrícula espacial 2D `4x4` dentro del latente (`4x4x16 = 256`
+     valores) con la esperanza de obtener reconstrucciones al menos igual de
+     buenas y un morphing geométricamente más ordenado.
+
+
+2. CÓMO SE HACE (DATOS Y CONFIGURACIÓN)
+--------------------------------------------------------------------------------
+- Datos: data/processed/ RGB 64x64x3 en float32 [0, 1] (60k train, 5k val, 10k test).
+- Hiperparámetros:
+    * SEED = 1234 | IMG_SIZE = 64 | CHANNELS = 3 | BATCH_SIZE = 128 | EPOCHS = 30.
+    * LATENT_CHANNELS = 16 -> LATENT_SHAPE = (4, 4, 16) -> LATENT_DIM = 256.
+- Checkpoints guardados en mejoras_autoencoders/checkpoints/ bajo
+  mejora1_spatial_bottleneck256:
+    * mejora1_spatial_bottleneck256.keras
+    * encoder_mejora1_spatial_bottleneck256.keras
+    * decoder_mejora1_spatial_bottleneck256.keras
+    * mejora1_spatial_bottleneck256_history.json
+- Entrenado en Apple M5 (Metal GPU), ~190-231 s/época (media ≈ 204 s/época).
+
+
+3. ARQUITECTURA EXPLICADA EN DETALLE
+--------------------------------------------------------------------------------
+3.1 ¿Qué es un "Spatial Bottleneck" y cómo funciona de forma sencilla?
+En todos los autoencoders anteriores (`AE_complex1`, `AE_complex1_latent`,
+`AE_complex2_VGG`), el encoder terminaba con un pequeño "mapa" de la cara de
+tamaño `4x4` con `256` canales (16 casillas espaciales × 256 características =
+4.096 números). Lo que hacíamos antes era:
+  1) Aplastar todo ese mapa en una sola fila larga de 4.096 números (`Flatten`).
+  2) Conectarlo todo contra todo con una capa `Dense(256)`.
+Eso tenía dos consecuencias:
+  - Destruía la posición 2D (mezclaba la esquina superior izquierda con la
+    esquina inferior derecha en cada neurona latente).
+  - Gastaba una barbaridad de parámetros: 4.096 × 256 ≈ 1.05 M en el encoder y
+    otros 1.05 M en la `Dense(4096)` del decoder (~2.1 M solo en el cuello).
+
+¿Qué hace `mejora1` en su lugar?
+No aplana el mapa. Sobre la cuadrícula `4x4x256` aplica una CONVOLUCIÓN 1x1 con
+16 filtros (`Conv2D(16, kernel_size=1)`):
+  - Una convolución 1x1 actúa como una pequeña capa densa aplicada por separado
+    a los 256 canales de CADA casilla `(i, j)` de la cuadrícula `4x4`, pero
+    REUTILIZANDO EXACTAMENTE LOS MISMOS PESOS en las 16 casillas.
+  - Resultado: un latente 3D de forma `(4, 4, 16)`. Sigue teniendo `4 × 4 × 16
+    = 256` números exactos (misma compresión 48:1), pero cada casilla `(i, j)`
+    conserva su lugar en la rejilla espacial del rostro.
+  - En el decoder ocurre lo inverso: recibe `(4, 4, 16)` y aplica una
+    convolución 1x1 de 256 filtros (`Conv2D(256, kernel_size=1)`) para volver a
+    `(4, 4, 256)` sin necesidad de `Dense` ni `Reshape`.
+
+Es exactamente el mismo truco de proyección por canales que hizo famosas a
+arquitecturas como **GoogLeNet (Inception)** y **ResNet**, pero aquí además
+aporta un sesgo espacial pensado para el morphing.
+
+Matiz técnico importante (campo receptivo):
+  Aunque el latente conserve una rejilla `4x4`, tras 4 convoluciones `4x4` con
+  `stride=2` cada celda ya tiene un campo receptivo de unos `46x46` píxeles
+  sobre la imagen de `64x64`, por lo que cada celda ya contiene información
+  parcialmente solapada de gran parte del rostro, no solo de su cuadrante aislado.
+
+3.2 Flujo paso a paso de los tensores (diagrama)
+
+  [ENCODER: encoder_ae]
+  Entrada RGB: (64, 64, 3)
+    -> Conv2D(32,  4x4, s=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (32, 32, 32)
+    -> Conv2D(64,  4x4, s=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (16, 16, 64)
+    -> Conv2D(128, 4x4, s=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (8,  8,  128)
+    -> Conv2D(256, 4x4, s=2, same, no bias) + BatchNorm + LeakyReLU(0.2) -> (4,  4,  256)
+    -> Conv2D(16,  1x1, same, L2=1e-5, name="latent_spatial")            -> (4,  4,  16)  [CAMBIO]
+
+  [DECODER: decoder_ae]
+  Entrada latente espacial z: (4, 4, 16)                                                    [CAMBIO]
+    -> Conv2D(256, 1x1, same, no bias) + BatchNorm + LeakyReLU(0.2)      -> (4,  4,  256)   [CAMBIO]
+    -> UpSampling2D(2x2, bilinear) + Conv2D(256, 3x3, no bias) + BN + LReLU -> (8,  8,  256)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(128, 3x3, no bias) + BN + LReLU -> (16, 16, 128)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(64,  3x3, no bias) + BN + LReLU -> (32, 32, 64)
+    -> UpSampling2D(2x2, bilinear) + Conv2D(32,  3x3, no bias) + BN + LReLU -> (64, 64, 32)
+    -> Conv2D(3, 3x3, same, activation="sigmoid", name="decoder_output")    -> (64, 64, 3)
+
+3.3 Parámetros del modelo y ahorro masivo frente a AE_complex2_VGG
+- Encoder:   695.696 parámetros (  694.736 entrenables,   960 no entrenables) — 2.65 MB
+  (La proyección `latent_spatial` 1x1 cuesta solo 4.112 parámetros vs 1.048.832 de Dense).
+- Decoder:   984.803 parámetros (  983.331 entrenables, 1.472 no entrenables) — 3.76 MB
+  (La expansión `conv2d_4` 1x1 cuesta solo 4.096 parámetros vs 1.048.576 de Dense).
+- Total:   1.680.499 parámetros (1.678.067 entrenables, 2.432 no entrenables) — 6.41 MB
+
+Comparación directa con AE_complex2_VGG (3.785.059 parámetros):
+  - Reducción de 2.104.560 parámetros (-55.6% de tamaño total) manteniendo la
+    misma capacidad nominal de 256 valores en el latente.
+
+3.4 Diferencias respecto a versiones anteriores
+  - Frente a `AE_complex2_VGG`: ÚNICO cambio en el cuello de botella: desaparecen
+    `Flatten`, `Dense(256)`, `Dense(4096)` y `Reshape`, reemplazados por dos
+    convoluciones `1x1` (`256 -> 16` y `16 -> 256`). Todo el tronco convolucional,
+    la pérdida VGG y el entrenamiento son 100% idénticos.
+  - Al interpolar en el morphing, el broadcasting pasa a ser 4D:
+    `(1 - alpha[:, None, None, None]) * z_a + alpha[:, None, None, None] * z_b`,
+    interpolando cada casilla `(i, j)` de A con su casilla equivalente `(i, j)` de B.
+
+
+4. FUNCIÓN DE PÉRDIDA Y OPTIMIZACIÓN
+--------------------------------------------------------------------------------
+Exactamente igual que en `AE_complex2_VGG`:
+  - Pérdida: `0.5 * L1 + 0.5 * (1 - SSIM) + 1e-4 * VGG(block1_conv2, block2_conv2)`.
+    (Los valores de `val_loss` sí son directamente comparables con `AE_complex2_VGG`).
+  - Optimizador: Adam + CosineDecay(1e-3 -> 1e-5 en 30 épocas) + EarlyStopping(6).
+
+
+5. EVALUACIÓN Y MORPHING
+--------------------------------------------------------------------------------
+- 5 reconstrucciones de test y curvas train/val.
+- FID de reconstrucción (1.000 de test vs 1.000 reales distintas).
+- Morphing lineal sobre el par 0 y 1 (`182638.jpg` -> `182640.jpg`), 9 pasos +
+  extremos.
+- GIF generado: `gif/fusion_mejora1_spatial256_morphing.gif` (80 fotogramas,
+  50 ms, 512x512).
+
+
+6. RESULTADOS OBTENIDOS
+--------------------------------------------------------------------------------
+- Mejor época: 30 de 30.
+- Loss entrenamiento: 0.121245 | Val loss: 0.123166 (baja un 2.4% frente a
+  0.126154 de `AE_complex2_VGG`, sin sobreajuste).
+- FID de reconstrucción (1.000 imágenes): 61.5248 (~61.52), frente a 61.17 de
+  `AE_complex2_VGG` (diferencia de +0.35 pts, dentro del ruido de la métrica).
+- Tiempo por época: ≈ 204 s (algo menor que ≈ 221 s en `AE_complex2_VGG`, aunque
+  en ejecuciones distintas).
+- Morphing visual: en el par fácil `182638 -> 182640` no se observan diferencias
+  claras respecto a `AE_complex2_VGG`. (En la evaluación común posterior sobre
+  24 pares de `comparativa_morphing` resumida en `explicacion_mejoras`, obtuvo
+  FID fotogramas = 101.8 e identidad media = 0.288 frente a 98.8 y 0.325 de
+  `AE_complex2_VGG`).
+
+
+7. CONCLUSIONES, LIMITACIONES Y SIGUIENTE PASO
+--------------------------------------------------------------------------------
+- Gran logro de eficiencia: el *Spatial Bottleneck* iguala prácticamente la
+  calidad de reconstrucción de `AE_complex2_VGG` (FID 61.52 vs 61.17, val_loss
+  ligeramente mejor) eliminando el 55.6% de los parámetros (de 3.79 M a 1.68 M).
+- Posible limitación arquitectónica: al eliminar las capas `Dense`, el cuello de
+  botella pierde comunicación global directa entre posiciones lejanas de la
+  cuadrícula `4x4` (por ejemplo, ojo izquierdo con ojo derecho).
+- Siguiente paso: esta arquitectura más ligera de 1.68 M pasa a ser el nuevo
+  BASELINE para probar módulos de atención espacial en `mejora2.ipynb` (CBAM) y
+  `mejora3.ipynb` (Self-Attention).

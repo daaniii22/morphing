@@ -1,0 +1,189 @@
+================================================================================
+RESUMEN DEL NOTEBOOK: mejora4.ipynb
+Título: Mejora 4 — VAE-GAN (Fine-tuning de VAE_complex1 con discriminador PatchGAN)
+================================================================================
+
+1. QUÉ SE BUSCA (OBJETIVO E HIPÓTESIS)
+--------------------------------------------------------------------------------
+Las tres primeras mejoras del Bloque 2 (`mejora1`-`mejora3`) mantuvieron el FID
+de reconstrucción estancado en ≈ 60-61 y no eliminaron la BORROSIDAD típica de
+los autoencoders (causada porque las pérdidas de reconstrucción tipo L1/SSIM
+promedian cuando hay incertidumbre).
+
+Este notebook aborda el **Bloque 5** de la hoja de ruta: una arquitectura
+híbrida **VAE-GAN**, partiendo del mejor VAE entrenado previamente
+(`VAE_complex1`, z = 256, β = 1, FID recon = 61.57, FID prior = 87.39) y
+añadiéndole un **Discriminador** que premie texturas y bordes realistas.
+
+Diseño científico riguroso — EXPERIMENTO DE CONTROL OBLIGATORIO:
+  En lugar de entrenar desde cero (caro e inestable), se hace *fine-tuning* de
+  10 épocas sobre los pesos ya entrenados de `VAE_complex1`. Pero si el modelo
+  cambiase tras 10 épocas extra, no sabríamos si se debe al discriminador o a
+  haber entrenado más. Por eso se ejecutan DOS experimentos idénticos:
+    1. **VAE-GAN** (`ADV_WEIGHT = 0.02`): fine-tuning con discriminador activo.
+    2. **Control** (`ADV_WEIGHT = 0`): mismo fine-tuning de 10 épocas sin que el
+       discriminador influya en el generador.
+  El efecto real del discriminador es la diferencia: `(VAE-GAN) - (Control)`.
+
+
+2. CÓMO SE HACE (DATOS, CONFIGURACIÓN Y ENTORNO)
+--------------------------------------------------------------------------------
+- Entorno: Google Colab (GPU T4 de 16 GB), ya que cada paso ejecuta el decoder
+  2 veces (reconstrucción + muestra del prior), el discriminador 3 veces y VGG16.
+- Datos: data/processed/ RGB 64x64x3 en [0, 1] (60k train, 5k val, 10k test).
+- Pares de evaluación: carga los mismos **24 pares fijos** de `VAE_complex2`
+  (`data/processed/eval_pairs.json`: 12 fáciles y 12 difíciles).
+- Hiperparámetros del fine-tuning:
+    * Modelo de partida: `autoencoders/checkpoints/encoder_ & decoder_vae_complex1_latent256.keras`.
+    * `SEED = 1234` | `BETA = 1.0` | `BATCH_SIZE = 64` (938 pasos/época, con `BatchSequence`).
+    * `EPOCHS = 10` (sin EarlyStopping, porque en GAN las pérdidas no son monótonas).
+    * `ADV_WEIGHT = 0.02` (y `0` para el control) | `ADV_PRIOR = True` | `REAL_LABEL = 0.9`.
+    * Optimizador Generador (encoder + decoder): `Adam(beta_1=0.5)` con
+      `CosineDecay` de `G_LR = 1e-4` a `G_MIN_LR = 1e-5`.
+    * Optimizador Discriminador: `Adam(beta_1=0.5)` con `D_LR = 1e-4` constante.
+    * Guardado al final de cada época (`SaveEachEpoch`) en
+      `mejoras_autoencoders/checkpoints/`: encoder, decoder, discriminator e historial.
+    * También exporta los fotogramas de morphing de los 24 pares a
+      `outputs/frames/` para `evaluacion/comparativa_morphing.ipynb`.
+
+
+3. ARQUITECTURA EXPLICADA EN DETALLE
+--------------------------------------------------------------------------------
+3.1 ¿Qué es un VAE-GAN y cómo funciona de forma sencilla?
+Un VAE-GAN combina dos mundos que se complementan:
+  - El **VAE (Generador = Encoder + Decoder)**: sabe comprimir cualquier foto
+    real a un espacio latente suave y regular (z = 256) y volver a dibujarla,
+    pero tiende a producir caras algo "lavadas" o borrosas.
+  - El **Discriminador PatchGAN (el "crítico de arte")**: es una pequeña red
+    convolucional que mira fotos y aprende a distinguir cuáles son fotografías
+    reales de CelebA y cuáles han sido dibujadas por el decoder (tanto
+    reconstrucciones como caras inventadas desde ruido `z' ~ N(0, I)`).
+
+¿Por qué un discriminador DE PARCHES (PatchGAN `8x8`) y no un único sí/no?
+  En lugar de dar una única nota global por imagen ("real" o "falsa"), el
+  discriminador reduce la imagen `64x64` a una cuadrícula `8x8` de decisiones
+  (64 logits). Cada casilla juzga si una región local de la cara (un ojo, un
+  mechón de pelo, un trozo de piel) parece real o artificial. Esto obliga al
+  decoder a cuidar la textura local y los bordes en toda la cara.
+
+Detalles de diseño del discriminador:
+  - SIN `BatchNormalization`: mezclar lotes reales y generados en BatchNorm
+    suele desestabilizar el entrenamiento adversario.
+  - Salida en *logits* (sin sigmoide final; la pérdida usa
+    `sigmoid_cross_entropy_with_logits` para estabilidad numérica).
+  - *One-sided label smoothing* (`REAL_LABEL = 0.9` en vez de `1.0`): evita que
+    el discriminador se vuelva demasiado confiado y mate los gradientes del generador.
+
+3.2 Flujo paso a paso de los tensores (diagrama)
+
+  [GENERADOR = ENCODER + DECODER de VAE_complex1 (cargados preentrenados)]
+  1) Rama de reconstrucción:
+     x (64, 64, 3) -> Encoder VAE -> [z_mean, z_log_var, z] (256,)
+     z (256,)      -> Decoder VAE -> x_rec (64, 64, 3)
+  2) Rama de generación desde el prior (`ADV_PRIOR = True`):
+     z_prior ~ N(0, I) (256,) -> Decoder VAE -> x_gen (64, 64, 3)
+
+  [DISCRIMINADOR: PatchGAN 8x8 (nuevo, entrenado desde cero)]
+  Entrada RGB: (64, 64, 3)  [se pasa 3 veces por paso: x, x_rec y x_gen]
+    -> Conv2D(64,  4x4, s=2, same) + LeakyReLU(0.2) -> (32, 32, 64)
+    -> Conv2D(128, 4x4, s=2, same) + LeakyReLU(0.2) -> (16, 16, 128)
+    -> Conv2D(256, 4x4, s=2, same) + LeakyReLU(0.2) -> (8,  8,  256)
+    -> Conv2D(1,   3x3, s=1, same, name="patch_logits") -> (8, 8, 1)  [64 logits]
+
+  [CLASE DE ENTRENAMIENTO: VAEGAN(keras.Model)]
+  Mantiene dos `GradientTape` (g_tape y d_tape) y dos optimizadores en paralelo
+  (`g_optimizer` y `d_optimizer`) dentro de un `train_step` personalizado.
+
+3.3 Parámetros del modelo
+- Encoder VAE (`VAE_complex1`): 2.789.248 parámetros (~2.79 M)
+- Decoder VAE (`VAE_complex1`): 2.044.643 parámetros (~2.04 M)
+- Discriminador PatchGAN:         661.185 parámetros (~0.66 M)
+- Total en entrenamiento:       5.495.076 parámetros (~5.50 M)
+- Total en inferencia/morphing: 4.833.891 parámetros (~4.83 M), exactamente el
+  mismo coste que `VAE_complex1`, porque el discriminador se descarta al usar
+  el modelo.
+
+3.4 Diferencias respecto a versiones anteriores
+  - Frente a `mejora1`-`mejora3`: no modifica un AE determinista; parte del
+    VAE probabilístico (`VAE_complex1`) y cambia la dinámica de entrenamiento a
+    un juego adversario con discriminador PatchGAN + evaluación en los 24 pares.
+  - Frente a `VAE_complex1`: misma arquitectura de encoder/decoder, pero
+    afinada 10 épocas más bajo la presión adicional de un discriminador sobre
+    reconstrucciones y muestras del prior (lote 64, Adam beta_1=0.5).
+
+
+4. FUNCIÓN DE PÉRDIDA ADVERSARIA + VAE
+--------------------------------------------------------------------------------
+- Pérdida del Discriminador (L_D):
+    L_D = BCE(D(x), 0.9) + 0.5 * [ BCE(D(x_rec), 0) + BCE(D(x_gen), 0) ]
+- Pérdida del Generador (L_G, sobre encoder + decoder):
+    L_G = L_recon(x, x_rec) + BETA * (D_KL / 12288)
+        + ADV_WEIGHT * 0.5 * [ BCE(D(x_rec), 1) + BCE(D(x_gen), 1) ]
+  donde `L_recon = 0.5*L1 + 0.5*(1 - SSIM) + 1e-4*VGG16`.
+  (Se conserva la pérdida de reconstrucción del VAE en lugar de reemplazarla por
+  activaciones internas del discriminador como en Larsen et al., para mantener
+  comparabilidad con la serie).
+- Tiempo de entrenamiento en Colab T4: ~188 s/época (~31 min las 10 épocas; el
+  control tardó ~184 s/época).
+
+
+5. EVALUACIÓN Y MORPHING
+--------------------------------------------------------------------------------
+Se comparan los 3 modelos bajo el protocolo de `VAE_complex2`:
+  - Reconstrucción sobre las 10.000 imágenes de test (MSE, SSIM) + FID sobre 1.000.
+  - Generación desde el prior `z ~ N(0, I)` (FID sobre 1.000 muestras).
+  - Morphing lineal (41 pasos) sobre los **24 pares** (`12` fáciles, `12` difíciles):
+    FID de fotogramas, nitidez del punto medio, uniformidad CV y error en extremos.
+  - GIF comparativo lado a lado (VAE izquierda vs VAE-GAN derecha) en un par
+    difícil (`195958 -> 189753`): `gif/fusion_mejora4_vaegan_vae_complex1_latent256_adv0p02_b64_morphing.gif`
+    (60 fotogramas, 50 ms, 384x192).
+
+
+6. RESULTADOS OBTENIDOS
+--------------------------------------------------------------------------------
+6.1 Dinámica del entrenamiento (10 épocas):
+  - Sin colapso ni divergencia; KL estable en 350-352 nats.
+  - Sin embargo, el discriminador va ganando terreno lentamente al generador y
+    `val_recon_loss` sube progresivamente de 0.1338 (VAE partida) a 0.1494
+    (época 1) y 0.1559 (época 10, +16%).
+
+6.2 Tabla comparativa completa (3 modelos):
+
+  Modelo                    |   MSE   |  SSIM  | FID recon | FID prior | FID fotogr. | Nitidez mid | Unif. CV
+  --------------------------|---------|--------|-----------|-----------|-------------|-------------|---------
+  VAE partida (VAE_c1)      | 0.00463 | 0.8330 |   61.57   |   87.39   |    99.18    |    0.630    |  0.170
+  Control (adv = 0)         | 0.00531 | 0.8246 |   61.99   |   86.64   |    98.32    |    0.626    |  0.200
+  VAE-GAN (adv = 0.02)      | 0.00583 | 0.7988 |   66.26   |   82.02   |   102.90    |    0.622    |  0.183
+
+  Desglose nitidez punto medio (fácil / difícil):
+    * VAE partida: 0.729 / 0.531 | Control: 0.729 / 0.524 | VAE-GAN: 0.727 / 0.517
+  Identidad medida después en `comparativa_morphing` (citada en `explicacion_mejoras`):
+    * Extremos: VAE 0.603 | Control 0.609 | VAE-GAN 0.567 (peor)
+    * Punto medio: VAE 0.321 | Control 0.323 | VAE-GAN 0.292 (peor)
+
+6.3 Efecto real del discriminador (VAE-GAN menos Control):
+  - FID de reconstrucción: +4.3 puntos (EMPEORA).
+  - FID de fotogramas de morphing: +4.6 puntos (EMPEORA).
+  - FID de generación desde el prior: -4.6 puntos (ÚNICA MEJORA clara: 86.64 -> 82.02).
+  - Fidelidad: MSE sube un +26% frente al VAE de partida (parte del empeoramiento,
+    +15%, ya ocurre en el control por reiniciar el LR a 1e-4 en el fine-tuning).
+  - Inspección visual: ojos, cejas y pelo ganan algo de contraste/textura, pero
+    aparecen tintes rojizos/saturación artificial y más deformaciones en muestras
+    generadas; el punto medio en pares difíciles sigue borroso.
+
+
+7. CONCLUSIONES, LIMITACIONES Y SIGUIENTE PASO
+--------------------------------------------------------------------------------
+- Resultado mixto y honesto: el discriminador PatchGAN NO rompe el suelo de FID
+  de reconstrucción (empeora a 66.26) ni mejora el morphing (ni en FID ni en
+  identidad). Solo mejora moderadamente la generación de caras nuevas desde el
+  prior (87.39 -> 82.02).
+- Aprendizaje metodológico clave: el experimento de control (`adv = 0`) demostró
+  que simplemente afinar un VAE con LR reiniciado a 1e-4 ya degrada ligeramente
+  el MSE y la uniformidad, y confirmó que los cambios grandes de FID vienen del
+  discriminador.
+- Limitaciones: una sola semilla, `ADV_WEIGHT` (0.02) y `D_LR` (constante 1e-4)
+  sin ajustar (el discriminador tiende a dominar en las últimas épocas).
+- Siguiente paso: explorar el Bloque 7 (`diffusion_generator.ipynb`), atacando
+  el problema de realismo y generación desde un paradigma completamente distinto:
+  modelos de difusión (DDPM / DDIM).

@@ -1,0 +1,170 @@
+================================================================================
+RESUMEN DEL NOTEBOOK: mejora2.ipynb
+Título: Mejora 2 — Atención espacial con CBAM sobre Spatial Bottleneck
+================================================================================
+
+1. QUÉ SE BUSCA (OBJETIVO E HIPÓTESIS)
+--------------------------------------------------------------------------------
+Partiendo directamente de `mejora1.ipynb` (Spatial Bottleneck `4x4x16`, 1.68 M
+parámetros, FID = 61.52) como nuevo baseline, este notebook implementa la primera
+mitad del punto 2.2 del Bloque 2: incorporar bloques de ATENCIÓN CONVOLUCIONAL
+**CBAM** (*Convolutional Block Attention Module*).
+
+Además, el notebook dedica la introducción a contrastar teóricamente **CBAM**
+frente a **Self-Attention** (que se implementará en `mejora3.ipynb`), explicando
+por qué ambos tienen sentido y qué papel cumple cada uno en caras de 64x64.
+
+Hipótesis:
+  Los fondos variados y ruidosos de CelebA consumen parte de la capacidad del
+  cuello de botella de 256 valores. Si añadimos bloques CBAM en las resoluciones
+  intermedias `16x16` y `8x8` (encoder y decoder), la red podrá apagar los
+  canales y zonas del fondo irrelevantes y concentrar su capacidad en los rasgos
+  faciales (ojos, nariz, boca), bajando el FID con un coste casi nulo.
+
+
+2. CÓMO SE HACE (DATOS Y CONFIGURACIÓN CONTROLADA)
+--------------------------------------------------------------------------------
+Todo se mantiene idéntico a `mejora1.ipynb` salvo los bloques CBAM:
+  - Datos: data/processed/ RGB 64x64x3 en [0, 1] (60k train, 5k val, 10k test).
+  - Hiperparámetros: SEED = 1234 | LATENT_SHAPE = (4, 4, 16) (256 valores) |
+    BATCH_SIZE = 128 | EPOCHS = 30.
+  - Pérdida: `0.5 * L1 + 0.5 * (1 - SSIM) + 1e-4 * VGG16` + Adam + CosineDecay
+    (1e-3 -> 1e-5) + EarlyStopping(6).
+  - Checkpoints en mejoras_autoencoders/checkpoints/ bajo mejora2_spatial_cbam256:
+      * mejora2_spatial_cbam256.keras
+      * encoder_mejora2_spatial_cbam256.keras
+      * decoder_mejora2_spatial_cbam256.keras
+      * mejora2_spatial_cbam256_history.json
+    (Al cargar con `TRAIN_MODEL = False` requiere registrar la capa personalizada
+    `CBAMBlock` en `custom_objects`).
+  - Entrenado en Apple M5 (Metal GPU), ~213-268 s/época.
+
+
+3. ARQUITECTURA EXPLICADA EN DETALLE
+--------------------------------------------------------------------------------
+3.1 ¿Qué es CBAM y cómo funciona de forma sencilla?
+Una convolución normal trata todos los filtros y todas las zonas de la imagen
+(la cara en el centro y la pared vacía en las esquinas) con la misma prioridad.
+**CBAM** (*Convolutional Block Attention Module*) es un módulo de atención ligero
+y 100% convolucional —NO es un Transformer ni calcula matrices QKV— que funciona
+como un "filtro inteligente de relevancia" en dos pasos secuenciales:
+
+  Paso 1 — ATENCIÓN DE CANAL ("¿QUÉ filtros importan más en esta foto?"):
+    - Resume cada canal 2D en dos números: su valor medio (Global Average Pooling)
+      y su valor máximo (Global Max Pooling).
+    - Pasa ambos resúmenes por un pequeño MLP compartido (Dense reducida a
+      C/8 con ReLU -> Dense de vuelta a C), suma ambos resultados y aplica una
+      función `sigmoid` para obtener un peso entre 0 y 1 por cada canal.
+    - Multiplica el mapa original por esos pesos: los filtros útiles para esa
+      cara (ej. textura de piel, contorno de ojos) se refuerzan y los inútiles
+      (ej. patrones de fondo) se atenúan.
+
+  Paso 2 — ATENCIÓN ESPACIAL ("¿DÓNDE está lo importante en la foto?"):
+    - Sobre la salida del paso 1, resume todos los canales en cada píxel `(h, w)`
+      mediante su media y su máximo a lo largo del eje de canales (quedan 2 mapas
+      2D apilados).
+    - Pasa esos 2 mapas por UNA sola convolución `7x7` con activación `sigmoid`,
+      generando un mapa de calor 2D de pesos en `[0, 1]`.
+    - Multiplica las características por ese mapa de calor: da pesos altos (~0.9)
+      a los rasgos faciales centrales y pesos bajos (~0.1) al fondo irrelevante.
+
+Diferencia clave frente a Self-Attention (`mejora3`):
+  - CBAM funciona por RELEVANCIA LOCAL (kernel 7x7, coste lineal O(H·W), muy
+    estable sin trucos especiales): sabe qué píxeles y canales son importantes,
+    pero NO conecta un ojo con el otro ni extremos opuestos de la cara.
+  - Self-Attention funciona por CORRESPONDENCIA GLOBAL (coste cuadrático):
+    conecta cada región con cualquier otra para coordinar simetría.
+
+3.2 Flujo paso a paso de los tensores (diagrama)
+
+  [ENCODER: encoder_ae]
+  Entrada RGB: (64, 64, 3)
+    -> Conv2D(32,  4x4, s=2) + BN + LeakyReLU(0.2)                          -> (32, 32, 32)
+    -> Conv2D(64,  4x4, s=2) + BN + LeakyReLU(0.2) -> CBAMBlock(ratio=8)    -> (16, 16, 64)   [NUEVO]
+    -> Conv2D(128, 4x4, s=2) + BN + LeakyReLU(0.2) -> CBAMBlock(ratio=8)    -> (8,  8,  128)  [NUEVO]
+    -> Conv2D(256, 4x4, s=2) + BN + LeakyReLU(0.2)                          -> (4,  4,  256)
+    -> Conv2D(16,  1x1, same, L2=1e-5, name="latent_spatial")               -> (4,  4,  16)
+
+  [DECODER: decoder_ae]
+  Entrada latente espacial z: (4, 4, 16)
+    -> Conv2D(256, 1x1, no bias) + BN + LeakyReLU(0.2)                      -> (4,  4,  256)
+    -> UpSampling2D(2x2, bilineal) + Conv2D(256, 3x3) + BN + LReLU
+       -> CBAMBlock(ratio=8)                                                -> (8,  8,  256)  [NUEVO]
+    -> UpSampling2D(2x2, bilineal) + Conv2D(128, 3x3) + BN + LReLU
+       -> CBAMBlock(ratio=8)                                                -> (16, 16, 128)  [NUEVO]
+    -> UpSampling2D(2x2, bilineal) + Conv2D(64,  3x3) + BN + LReLU          -> (32, 32, 64)
+    -> UpSampling2D(2x2, bilineal) + Conv2D(32,  3x3) + BN + LReLU          -> (64, 64, 32)
+    -> Conv2D(3, 3x3, same, activation="sigmoid", name="decoder_output")    -> (64, 64, 3)
+
+3.3 Parámetros del modelo (extraordinariamente ligero)
+- Encoder:   701.228 parámetros (  700.268 entrenables,   960 no entrenables) — 2.67 MB
+  (cbam_enc_64 añade 1.194 params; cbam_enc_128 añade 4.338 params -> +5.532).
+- Decoder: 1.005.911 parámetros (1.004.439 entrenables, 1.472 no entrenables) — 3.84 MB
+  (cbam_dec_256 añade 16.770 params; cbam_dec_128 añade 4.338 params -> +21.108).
+- Total:   1.707.139 parámetros (1.704.707 entrenables, 2.432 no entrenables) — 6.51 MB
+  Respecto a `mejora1` (1.680.499), los 4 bloques CBAM solo añaden +26.640
+  parámetros (+1.58%).
+
+3.4 Diferencias respecto a versiones anteriores
+  - Frente a `mejora1`: arquitectura idéntica (Spatial Bottleneck 4x4x16) más
+    4 bloques `CBAMBlock(ratio=8, kernel_size=7)` insertados en `16x16` y `8x8`
+    en encoder y decoder.
+  - Frente a `AE_complex2_VGG`: menos de la mitad de parámetros (1.71 M vs 3.79 M),
+    latente espacial en vez de plano, y filtrado atencional de canal y espacio.
+
+
+4. FUNCIÓN DE PÉRDIDA Y OPTIMIZACIÓN
+--------------------------------------------------------------------------------
+Idénticas a `mejora1.ipynb` y `AE_complex2_VGG`:
+  - Pérdida: `0.5 * L1 + 0.5 * (1 - SSIM) + 1e-4 * VGG16`.
+  - Optimizador: Adam + CosineDecay(1e-3 -> 1e-5 en 30 épocas) + EarlyStopping(6).
+
+
+5. EVALUACIÓN Y MORPHING
+--------------------------------------------------------------------------------
+- 5 reconstrucciones de test y curvas train/val.
+- FID de reconstrucción sobre 1.000 caras de test frente a 1.000 reales distintas.
+- Morphing lineal sobre el par 0 y 1 (`182638.jpg` -> `182640.jpg`), 9 pasos +
+  extremos.
+- GIF generado: `gif/fusion_mejora2_cbam256_morphing.gif` (80 fotogramas,
+  50 ms, 512x512).
+
+
+6. RESULTADOS OBTENIDOS EN ESTE NOTEBOOK
+--------------------------------------------------------------------------------
+- Mejor época: 30 de 30.
+- Loss de entrenamiento: 0.114677 | Val loss: 0.116896
+  (Baja un 5.1% frente a `mejora1` [0.1232] y un 7.3% frente a `AE_complex2_VGG`
+  [0.1262], sin sobreajuste).
+- FID de reconstrucción (1.000 imágenes): 60.3660 (~60.37), mejorando en 1.16
+  puntos a `mejora1` (61.52) y en 0.80 puntos a `AE_complex2_VGG` (61.17).
+
+Tabla comparativa del bloque (resultados registrados en los notebooks):
+  Modelo              | Latente  | Params | val_loss | FID recon
+  --------------------|----------|--------|----------|----------
+  AE_complex2_VGG     | 256 (1D) | 3.79 M |  0.1262  |  61.17
+  mejora1 (Spatial)   | 4x4x16   | 1.68 M |  0.1232  |  61.52
+  mejora2 (+ CBAM)    | 4x4x16   | 1.71 M |  0.1169  |  60.37
+
+NOTA IMPORTANTE DE CONSISTENCIA (documentada en `explicacion_mejoras.ipynb`):
+  Al recargar posteriormente los checkpoints guardados de `mejora2` en la
+  evaluación común `comparativa_morphing` (24 pares), el modelo cargado dio
+  reconstrucciones muy degradadas (MSE ≈ 0.018, SSIM ≈ 0.64, FID fotogramas
+  133.5 frente a ~0.0045 y ~0.83 esperables). Por ello en `explicacion_mejoras`
+  se advierte que los ficheros guardados en disco de `mejora2` no son fiables
+  hasta verificar que correspondan a los pesos entrenados en este notebook.
+
+
+7. CONCLUSIONES Y SIGUIENTE PASO
+--------------------------------------------------------------------------------
+- Dentro del propio notebook, CBAM logra la mejor `val_loss` (0.1169) y el mejor
+  FID de reconstrucción en color de los autoencoders deterministas (60.37) con
+  apenas +26k parámetros extra (+1.6%).
+- Limitación intrínseca de CBAM: sigue operando de forma local (kernel 7x7), por
+  lo que no comunica regiones distantes del rostro (simetría ojo izquierdo/derecho,
+  gafas, iluminación global).
+- También se menciona una prueba privada combinando CBAM + Self-Attention que no
+  aportó mejoras claras a 64x64.
+- Siguiente paso: en `mejora3.ipynb` se prueba la alternativa complementaria de
+  atención global (**Self-Attention** estilo Transformer en 8x8) sobre el mismo
+  baseline `mejora1`.

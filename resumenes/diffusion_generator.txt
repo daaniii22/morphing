@@ -1,0 +1,222 @@
+================================================================================
+RESUMEN DEL NOTEBOOK: diffusion_generator.ipynb
+Título: Diffusion Generator — Morphing facial con modelos de difusión (DDPM / DDIM)
+================================================================================
+
+1. QUÉ SE BUSCA (OBJETIVO Y CAMBIO DE PARADIGMA)
+--------------------------------------------------------------------------------
+Este notebook corresponde al **Bloque 7** de la hoja de ruta y supone un cambio
+radical de paradigma frente a todos los autoencoders y VAEs anteriores: en vez
+de comprimir la cara en un vector pequeño `z` e intentar dibujarla de golpe en
+una sola pasada (lo que causaba borrosidad y el techo de FID ≈ 61 en reconstrucción
+y ≈ 82-87 en generación), se entrena desde cero un **MODELO DE DIFUSIÓN
+(DDPM / DDIM)** sobre las mismas caras RGB de `64x64`.
+
+¿Qué se busca comprobar?
+  1. Si descomponer la creación de una cara en muchos pequeños pasos de limpieza
+     de ruido permite generar rostros mucho más nítidos y realistas que los VAEs
+     sin sufrir las inestabilidades ni el *mode collapse* de las GANs.
+  2. Si es posible realizar reconstrucción y **morphing facial** entre dos caras
+     reales sin tener un encoder explícito, aprovechando que el muestreo DDIM
+     determinista (η = 0) es matemáticamente reversible (**inversión DDIM** +
+     interpolación esférica **SLERP** en el ruido latente x_T).
+  3. Estudiar qué configuración del muestreador DDIM (número de pasos y
+     estocasticidad η) da mejor calidad sin reentrenar la red.
+
+
+2. CÓMO SE HACE (DATOS, CONFIGURACIÓN Y ENTORNO)
+--------------------------------------------------------------------------------
+- Entorno: Google Colab Pro con **GPU NVIDIA L4** (precisión `float32`,
+  `set_memory_growth`).
+- Datos y normalización (diferente a los AE/VAE):
+    * Particiones de `data/processed/`, pero en `train` se usa un **subconjunto
+      de 40.000 caras** (en vez de 60.000) para recortar un tercio el tiempo por
+      época dada la pesadez de la U-Net. `val` (5.000) y `test` (10.000) intactos.
+    * Normalización al rango **[-1.0, +1.0]** (no [0, 1]), centrado en 0 para
+      encajar con el ruido gaussiano N(0, I). Sin data augmentation.
+- Hiperparámetros de difusión y entrenamiento:
+    * `SEED = 1234` | `IMG_SIZE = 64` | `CHANNELS = 3` | `BATCH_SIZE = 128`.
+    * Pasos de difusión: `TIMESTEPS = 1000` con **Cosine Schedule** (`COSINE_S = 0.008`,
+      `beta_max = 0.2`; en t=0, alpha_bar=0.99996; en t=500, 0.4923; en t=999, 2.64e-5).
+    * Entrenamiento en **2 fases** (70 épocas totales, 313 pasos/época):
+        - Fase 1 (épocas 1-30): `AdamW(lr=2e-4 -> CosineDecay alpha=0.05, wd=1e-4, clipnorm=1.0)`.
+        - Fase 2 extra (`RUN_EXTRA_TRAINING = True`, épocas 31-70): 40 épocas
+          adicionales continuando desde los mejores pesos con `LR_EXTRA = 5e-5`
+          y un nuevo `CosineDecay`.
+    * Seguimiento durante entrenamiento (`ValFIDAndTrackerCallback`): cada 5
+      épocas genera 500 caras con DDIM (25 pasos, η=0), mide `val_fid` frente a
+      características cacheadas de validación y restaura los mejores pesos.
+    * Checkpoints en Drive (`mejoras_autoencoders/checkpoints_diffusion/`):
+      `diffusion_unet.keras`, historial, evolución visual, estudio DDIM y CSV.
+
+
+3. ARQUITECTURA EXPLICADA EN DETALLE
+--------------------------------------------------------------------------------
+3.1 ¿Qué es un modelo de difusión (DDPM/DDIM) y cómo funciona de forma sencilla?
+A diferencia de un autoencoder (que comprime la cara a 256 números y luego la
+dibuja de una sola vez), un modelo de difusión funciona como un "escultor paciente":
+  - **Proceso directo (ensuciar):** partiendo de una foto limpia `x_0` (t=0),
+    vamos añadiendo ruido gaussiano poco a poco a lo largo de T = 1000 pasos
+    hasta que en `t = 999` solo queda ruido puro `x_999 ~ N(0, I)`. Gracias al
+    *Cosine Schedule* y a la propiedad de las gaussianas, en entrenamiento se
+    salta a cualquier paso `t` en una sola fórmula cerrada `q_sample`.
+  - **Entrenamiento:** la red NUNCA genera caras enteras al entrenar. Para cada
+    foto del lote elige un paso `t` al azar, la ensucia con ruido conocido ε y
+    entrena una **U-Net** para predecir exactamente ese ruido ε minimizando el MSE.
+  - **Inferencia (limpiar):** partiendo de ruido puro `x_999`, se pregunta a la
+    U-Net repetidamente qué ruido sobra y se va limpiando paso a paso (con DDIM
+    bastan 25-100 saltos en vez de 1000) hasta que emerge una cara nítida.
+  - **¿Cómo hace morphing SIN encoder?** Como DDIM con `η = 0` es determinista y
+    reversible (una ODE), puede ejecutarse "hacia atrás" (`ddim_invert`): parte
+    de una foto real `x_0` y la convierte en el ruido estructurado exacto `x_T`
+    (`64x64x3 = 12.288` valores) que la regenera. Interpolando con **SLERP** en
+    ese espacio de ruido entre `x_T^(A)` y `x_T^(B)` y limpiando cada punto se
+    obtiene el morphing.
+
+3.2 La arquitectura U-Net de difusión y sus componentes clave
+La red `diffusion_unet` recibe DOS entradas: `[noisy_image (64,64,3), timestep t]`
+y devuelve el ruido predicho `pred_noise (64,64,3)`.
+
+¿Por qué aquí SÍ se usan *skip connections* tipo U-Net (a diferencia de los AE)?
+  En los autoencoders las conexiones de salto eran "hacer trampa" porque
+  queríamos obligar a la cara a pasar por un vector `z` de 256 números. Aquí la
+  U-Net NO comprime para obtener un latente pequeño: su trabajo es predecir un
+  mapa de ruido del mismo tamaño `64x64x3` conservando cada detalle fino de la
+  imagen ruidosa de entrada `x_t`. El "espacio latente" es el propio tensor de
+  ruido `x_T`, así que las *skip connections* por concatenación son esenciales.
+
+Explicación sencilla de los 5 ingredientes modernos dentro de la U-Net:
+  1. **Rama temporal (Sinusoidal Time Embedding + MLP):**
+     La red debe saber si la imagen está casi limpia (`t=20`) o es puro ruido
+     (`t=800`). Convierte el entero `t` en un vector de 64 senos y cosenos
+     (como el *Positional Encoding* de los Transformers) y lo proyecta con un MLP
+     `Dense(256, SiLU) -> Dense(256)`.
+  2. **Modulación FiLM en cada ResBlock (`FiLM(x) = γ(t) * x + β(t)`):**
+     En cada bloque residual, el vector temporal de 256D pasa por dos capas
+     `Dense` (`scale` inicializada en 1 y `shift` en 0) que reescalan y desplazan
+     cada canal tras la normalización. Así cada bloque adapta su comportamiento
+     al nivel de ruido exacto `t`.
+  3. **GroupNormalization en lugar de BatchNormalization:**
+     En cada lote cada imagen tiene un `t` diferente (niveles de ruido dispares).
+     BatchNorm mezclaría estadísticas incompatibles entre imágenes; GroupNorm
+     normaliza grupos de hasta 16 canales dentro de CADA imagen por separado.
+  4. **Activación SiLU (`swish`) y Dropout 0.1 en 16x16 y 8x8:**
+     SiLU (`x * sigmoid(x)`) es suave y diferenciable en todo punto (evita
+     neuronas muertas); Dropout 0.1 regulariza las escalas más pesadas (256 filtros).
+  5. **Self-Attention multi-cabeza (`MultiHeadAttention`, 4 cabezas) en 8x8:**
+     En el cuello de botella `8x8x256` (64 tokens), la atención global asegura
+     la simetría facial y coherencia global (dejada solo en 8x8 para evitar el
+     coste cuadrático 16x mayor en 16x16).
+
+3.3 Flujo paso a paso de los tensores (diagrama)
+
+  [RAMA TEMPORAL]
+  timestep_input () -> SinusoidalTimeEmbedding(64) -> Dense(256, SiLU) -> Dense(256) = t_emb
+  (t_emb modula TODOS los ResBlocks mediante FiLM)
+
+  Estructura interna de cada ResBlock(x, t_emb, C):
+    GroupNorm -> SiLU -> Conv3x3(C) -> GroupNorm -> FiLM(t_emb)
+    -> SiLU -> [Dropout 0.1 en 16x16/8x8] -> Conv3x3(C) + Skip(x o Conv1x1)
+
+  [CAMINO U-NET]
+  Entrada noisy_image x_t: (64, 64, 3) -> stem_conv Conv3x3(64) -> (64, 64, 64)
+
+  ENCODER (4 escalas: 64 -> 32 -> 16 -> 8, filtros 64, 128, 256, 256):
+    Nivel 0 (64x64): ResBlock(64)  ──[skip0]──> Conv3x3(s=2) -> (32, 32, 64)
+    Nivel 1 (32x32): ResBlock(128) ──[skip1]──> Conv3x3(s=2) -> (16, 16, 128)
+    Nivel 2 (16x16): ResBlock(256, drop=0.1) ──[skip2]──> Conv3x3(s=2) -> (8, 8, 256)
+    Nivel 3 ( 8x8 ): ResBlock(256, drop=0.1) -> (8, 8, 256)
+
+  CUELLO DE BOTELLA (8x8x256):
+    -> MultiHeadAttention(4 cabezas, key_dim=64, con GroupNorm + residual) -> (8, 8, 256)
+    -> ResBlock(256, drop=0.1)                                             -> (8, 8, 256)
+
+  DECODER (8 -> 16 -> 32 -> 64):
+    Nivel 2 (16x16): UpBilinear(x2)+Conv3x3(256) -> Concat([x, skip2]) -> ResBlock(256, drop=0.1)
+    Nivel 1 (32x32): UpBilinear(x2)+Conv3x3(128) -> Concat([x, skip1]) -> ResBlock(128)
+    Nivel 0 (64x64): UpBilinear(x2)+Conv3x3(64)  -> Concat([x, skip0]) -> ResBlock(64)
+
+  CABEZA DE SALIDA:
+    -> GroupNorm -> SiLU -> Conv3x3(3, kernel_initializer="zeros", name="pred_noise") -> (64, 64, 3)
+
+3.4 Parámetros del modelo
+- `diffusion_unet`: **8.891.139 parámetros** (100% entrenables, 0 no entrenables;
+  33.92 MB). No tiene parámetros no entrenables porque usa `GroupNormalization`
+  en vez de `BatchNormalization`.
+
+3.5 Diferencias respecto a todos los modelos anteriores (AE, VAE y VAE-GAN)
+  - Sin cuello de botella compresor de 256D: el espacio latente es ruido `x_T`
+    de 12.288 dimensiones (`64x64x3`).
+  - Generación iterativa (10-100 pasos) en vez de 1 solo forward pass (inferencia
+    mucho más lenta pero calidad generativa muy superior).
+  - Pérdida muy simple (MSE sobre el ruido predicho, sin VGG ni discriminador).
+  - Usa U-Net con skip connections, GroupNorm, SiLU, FiLM temporal y
+    MultiHeadAttention de 4 cabezas.
+
+
+4. ESTUDIO DE MUESTREO DDIM (SIN REENTRENAR) Y MORPHING CON SLERP
+--------------------------------------------------------------------------------
+Con los mismos pesos entrenados con DDPM, el notebook realiza un estudio
+sistemático del muestreador DDIM sobre 500 caras de validación:
+  - Experimento A (estocasticidad η con 50 pasos):
+      * DDIM 50 (η=0.0, determinista): val_FID = 69.39 (35.4 s)
+      * DDIM 50 (η=0.5):               val_FID = 60.91 (37.2 s)
+      * DDIM 50 (η=1.0, estocástico):  val_FID = 53.74 (37.2 s) -> GANADOR η=1
+    (Reintroducir algo de ruido en cada salto ayuda a corregir pequeños errores
+    acumulados al generar caras nuevas).
+  - Experimento B (número de pasos con η=1.0):
+      * DDIM 10  (η=1): val_FID = 67.31 ( 7.52 s)
+      * DDIM 25  (η=1): val_FID = 55.85 (18.64 s)
+      * DDIM 50  (η=1): val_FID = 53.74 (37.18 s)
+      * DDIM 100 (η=1): val_FID = 52.57 (74.39 s) -> GANADOR GLOBAL
+
+Morphing (Sección 7):
+  - Se invierten las dos caras reales con `ddim_invert` (50 pasos, η=0), se
+    interpola `x_T^(A)` y `x_T^(B)` obligatoriamente con **SLERP** (en 12.288D
+    la interpolación lineal reduciría la varianza a la mitad en α=0.5 y sacaría
+    el ruido de la hiperesfera de radio ≈ 110.85) y se decodifica con
+    `ddim_sample(..., steps=50, eta=0.0)`.
+  - Visualizaciones: 5 reconstrucciones de test con mapa de error absoluto, par
+    0 y 1 (`182638.jpg -> 182640.jpg`), rejilla de 4 pares de test, morphing
+    directo entre 2 caras inventadas desde ruido puro, y GIF de 80 fotogramas
+    (`gif/fusion_diffusion_morphing.gif`, 50 ms, 512x512).
+
+
+5. RESULTADOS OBTENIDOS
+--------------------------------------------------------------------------------
+5.1 Entrenamiento (70 épocas totales en Colab L4, ~103.8 s/época, >2 horas):
+  - Fase 1 (épocas 1-30): `val_fid` baja de 201.21 (ep 5) a 84.31 (ep 30).
+  - Fase 2 (épocas 31-70): `val_fid` sigue bajando hasta **69.34** en la época 70
+    (mejor `val_loss` MSE = 0.03608 en la época 64).
+
+5.2 Evaluación cuantitativa final en `test` (protocolo de 1.000 muestras):
+  Modelo                   | L1 (MAE) | 1 - SSIM | FID recon (1k) | FID caras nuevas (1k)
+  -------------------------|----------|----------|----------------|----------------------
+  diffusion_generator      |  0.1036  |  0.2367  |     83.20      |        37.24
+  Suelo real (val vs test) |    -     |    -     |       -        |        21.77
+
+  Comparativa de referencia con la serie VAE:
+  - Generación de caras nuevas: **37.24** frente a **87.39** (`VAE_complex1`) y
+    **82.02** (`mejora4` VAE-GAN). Es con enorme diferencia el MEJOR modelo
+    generativo de todo el proyecto (acercándose al suelo real de 21.77).
+  - Reconstrucción (inversión DDIM 50 pasos): **83.20** frente a **61.17**
+    (`AE_complex2_VGG`) y **61.57** (`VAE_complex1`). Reconstruye peor y con
+    más artefactos que los autoencoders.
+
+
+6. CONCLUSIONES, LIMITACIONES Y TRABAJO FUTURO
+--------------------------------------------------------------------------------
+- Conclusión principal: el modelo de difusión demuestra un salto enorme en
+  generación realista (FID 37.24 vs 82-87 de VAEs/VAE-GAN), pero en esta
+  ejecución de 70 épocas sufre **infraentrenamiento** (como confirmó la mejora
+  fuerte al pasar de 30 a 70 épocas) y produce artefactos notables en
+  reconstrucción (FID 83.20).
+- Coste elevado: >2 horas en una GPU NVIDIA L4 de Colab Pro en `float32`, sin
+  precisión mixta ni EMA ni XLA en esta versión.
+- Limitación de comparativa: este notebook no evaluó los 24 pares fijos ni
+  guardó fotogramas para `comparativa_morphing` (pendiente para medir identidad
+  con FaceNet frente a los AE/VAE y métodos clásicos).
+- Trabajo futuro natural: entrenar muchas más épocas acelerando con precisión
+  mixta (`mixed_bfloat16`), XLA, EMA y Self-Attention en 16x16 (precisamente
+  las mejoras implementadas después en `diffusion_generator-3.ipynb`), o bien
+  acoplar un encoder semántico (DiffAE) / difusión latente (LDM).

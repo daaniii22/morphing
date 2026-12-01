@@ -1,0 +1,371 @@
+================================================================================
+RESUMEN DEL NOTEBOOK: comparativa_morphing.ipynb
+Título: Comparativa integral de métodos de morphing facial (clásicos vs generativos)
+================================================================================
+
+1. QUÉ SE BUSCA (OBJETIVO, CONTEXTO Y ALCANCE)
+--------------------------------------------------------------------------------
+Este notebook es el **banco de pruebas unificado (Experimento D)** del proyecto.
+Su objetivo es comparar bajo un protocolo idéntico, justo y reproducible todos
+los modelos generativos entrenados en el proyecto (autoencoders deterministas,
+autoencoders con mejoras arquitectónicas, VAEs y VAE-GAN) frente a dos métodos
+clásicos sin entrenamiento:
+  - Mezcla directa (*cross-dissolve* en espacio de píxeles).
+  - Transporte Óptimo Convolucional (*Sinkhorn OT*, que actúa como método de
+    referencia `REFERENCE_METHOD` en todas las comparaciones estadísticas).
+
+Preguntas clave que busca responder:
+  1. ¿Superan los modelos generativos (AE/VAE/VAE-GAN) al morphing clásico en
+     métricas automáticas (FID, uniformidad, nitidez, fidelidad en extremos e
+     identidad facial con FaceNet)?
+  2. ¿Qué aporta realmente cada cambio arquitectónico (`mejora1` cuello espacial,
+     `mejora2` CBAM, `mejora3` autoatención, `mejora4` discriminador PatchGAN, y
+     reducción de dimensión latente en `VAE_complex2`) al hacer morphing?
+  3. ¿Qué capturan —y qué NO capturan— las métricas cuantitativas frente a la
+     inspección visual directa de los fotogramas intermedios?
+
+Qué queda fuera explícitamente:
+  - El modelo de difusión (`diffusion_generator.ipynb`) NO está incluido en esta
+    tabla porque no se evaluó sobre los mismos 24 pares ni guardó sus fotogramas
+    en `outputs/frames/`. El notebook deja documentado que bastaría generar sus
+    secuencias sobre `eval_pairs.json` y guardarlas como array `(24, 41, 64, 64, 3)`
+    en `uint8` dentro de `outputs/frames/` para que la comparativa las cargue
+    automáticamente.
+
+
+2. CÓMO SE HACE (DATOS, PARES DE EVALUACIÓN Y PIPELINE)
+--------------------------------------------------------------------------------
+- Dataset y partición:
+    * Split `test` de CelebA preprocesado (`../data/processed/test/`):
+      `10,000` imágenes RGB de `64x64x3` normalizadas a `[0, 1]`, con sus
+      atributos (`attrs.npy`) e identificadores (`ids.npy`), más el archivo de
+      landmarks faciales `list_landmarks_align_celeba.csv`.
+    * Reserva estricta sin fugas:
+        - `test[0:1000]` y `test[1000:2000]` (`2,000` primeras imágenes) quedan
+          reservadas para el cálculo de referencia del FID (en concreto, este
+          notebook usa `test[1000:2000]`, `FID_REAL_SAMPLES = 1000` reales).
+        - Los pares de morphing solo se escogen a partir del índice `>= 2000`.
+- Protocolo de 24 pares fijos (`data/processed/eval_pairs.json`, `SEED = 1234`):
+    * Son exactamente los mismos 24 pares definidos en `VAE_complex2`, divididos
+      en dos niveles de dificultad usando un proxy de giro horizontal de la cabeza
+      (`yaw_proxy = (nose_x - eyes_middle) / eyes_distance`) y atributos:
+        - **12 pares fáciles**: sin gafas ni sombrero, mismo sexo, misma sonrisa,
+          mismo color de pelo y diferencia de giro `|Δyaw| <= 0.08` (media real:
+          `0.05`).
+        - **12 pares difíciles**: distinto sexo y gran cambio de pose
+          `|Δyaw| >= 0.30` (media real: `0.53`).
+    * Cada par se interpola en **`N_ALPHAS = 41` pasos lineales** equiespaciados
+      $\alpha \in [0.0, 1.0]$ (punto medio en índice `MID = 20`, $\alpha = 0.5$).
+    * Para cada método se genera un tensor estándar de fotogramas
+      `(24, 41, 64, 64, 3)` en `uint8`.
+- Flujo completo del notebook:
+    1. Generación de los 2 baselines clásicos (`Mezcla directa` y `Sinkhorn OT`).
+    2. Carga de 7 checkpoints Keras (encoder + decoder) de `autoencoders/` y
+       `mejoras_autoencoders/`, codificación de los extremos (usando `z_mean`
+       determinista en los VAEs), interpolación lineal en latente y decodificación.
+    3. Carga automática de secuencias pregeneradas (`.npy` en `../outputs/frames/`)
+       para incorporar `VAE-GAN (mejora4)` y su `Control sin adversario (mejora4)`
+       (ambos entrenados con lote 64 e interpolación lineal; se filtran archivos
+       SLERP y pruebas descartadas como `mejora5`).
+    4. Cálculo de 6 métricas de morphing + intervalos de confianza pareados al 95%
+       por bootstrap frente a `Sinkhorn OT` (global y desglosado fácil/difícil).
+    5. Cálculo de la curva de identidad facial con FaceNet (4 métricas + bootstrap
+       pareado + gráficos por método y dificultad).
+    6. Visualización cualitativa en cuadrículas de 9 pasos para 1 par fácil y 1
+       par difícil con los 11 métodos alineados.
+
+
+3. ARQUITECTURA DE LOS MÉTODOS COMPARADOS Y DEL SISTEMA DE EVALUACIÓN
+--------------------------------------------------------------------------------
+Al ser un notebook de evaluación comparativa, aquí conviven **tres capas de
+arquitectura**: (A) los 2 métodos clásicos sin red neuronal, (B) los 9 modelos
+generativos evaluados (junto con sus capas custom necesarias para cargarlos), y
+(C) las 2 redes neuronales externas utilizadas como jueces objetivos (Inception-v3
+para FID y FaceNet para identidad).
+
+3.1 Baselines clásicos sin entrenamiento (trabajan directo en píxeles 64x64)
+  a) Mezcla directa (*Cross-dissolve*):
+     - Fórmula directa píxel a píxel: $I(\alpha) = (1 - \alpha) A + \alpha B$.
+     - No comprende geometría ni partes de la cara: simplemente funde una imagen
+       sobre la otra. Garantiza error `0` en extremos y transiciones constantes,
+       pero produce doble exposición (*ghosting*) cuando los rasgos no coinciden.
+
+  b) Transporte Óptimo Convolucional (*Sinkhorn OT*, referencia principal):
+     - ¿Qué es de forma sencilla? Trata cada cara (convertida a escala de grises
+       o luminancia `0.299 R + 0.587 G + 0.114 B`, normalizada para sumar 1) como
+       un "montón de arena" 2D y calcula la forma de menor coste energético de
+       mover la arena de la cara A hasta formar la cara B.
+     - Cómo funciona paso a paso en el código:
+         1. Calcula las masas normalizadas $\mu_0, \mu_1$ de las dos caras.
+         2. Ejecuta `OT_ITERS = 20` iteraciones de **Sinkhorn convolucional**
+            con regularización entrópica escalada `reg = OT_REG * 64^2 = 4.096`
+            (`OT_REG = 0.001`). En lugar de multiplicar por una matriz gigante
+            `4096x4096`, aplica un kernel gaussiano separable 1D en vertical y
+            horizontal (`convolve1d`, `sigma = sqrt(reg / 2)`), haciendo el
+            algoritmo ultrarrápido (`0.2 s` para los 24 pares completos).
+         3. De los potenciales duales `(u, v)` obtiene dos campos de desplazamiento
+            2D (hacia delante `dx_fw, dy_fw` y hacia atrás `dx_bw, dy_bw`)
+            tomando el gradiente de `-reg * log(potencial)` y suavizándolo con un
+            filtro gaussiano (`OT_SMOOTH = 2.0 * 64 / 512 = 0.25`).
+         4. Para cada $\alpha$, deforma A hacia B (`warp_color` con `cv2.remap`
+            bilineal) y B hacia A en proporción $(1 - \alpha)$, y combina ambas
+            imágenes deformadas: $(1-\alpha) \cdot \text{warp}(A, \alpha) +
+            \alpha \cdot \text{warp}(B, 1-\alpha)$.
+     - Diferencia clave vs modelos neuronales: no aprende qué es un ojo o una
+       boca; solo mueve brillo localmente. Tarda `0.2 s` (sin GPU ni entrenamiento)
+       y tiene error `0` exacto en los extremos, pero en `64x64` sin reajustar
+       parámetros deja rasgos duplicados y pequeños bloques/bordes irregulares.
+
+3.2 Los 9 modelos generativos comparados (y sus diferencias arquitectónicas)
+  Todos comparten la misma idea base —comprimir la imagen `64x64x3` a un código
+  latente, caminar en línea recta en ese espacio y reconstruir— pero representan
+  la evolución arquitectónica completa del proyecto:
+
+  1. `AE_complex2_VGG` (AE base, `z = 256` vectorial):
+     - Encoder/decoder convolucional de 4 niveles con `Flatten + Dense(256)` y
+       `Dense(4096) + Reshape(4,4,256)`. Entrenado con pérdida compuesta
+       `L1 + (1-SSIM) + VGG16 temprana`. ~3.79M parámetros.
+  2. `mejora1 (cuello espacial)` (`z = (4, 4, 16) = 256`):
+     - Sustituye las capas densas del cuello de botella por convoluciones `1x1`
+       para preservar la cuadrícula 2D y recortar los parámetros un 55.6% (~1.68M).
+  3. `mejora2 (CBAM)` (`z = (4, 4, 16) = 256`):
+     - Añade 4 bloques `CBAMBlock` (atención de canal + atención espacial 7x7)
+       sobre `mejora1` en `16x16` y `8x8` (~1.71M).
+     - AVISO CRÍTICO: los checkpoints cargados desde `mejoras_autoencoders/`
+       reconstruyen con mucho error (`MSE = 0.017`, aspecto lavado/desvaído), por
+       lo que sus métricas aquí están marcadas como **no fiables**.
+  4. `mejora3 (autoatención)` (`z = (4, 4, 16) = 256`):
+     - Añade 2 bloques `SelfAttention2D` estilo SAGAN (QKV con convs `1x1` y
+       escalar residual `gamma`) en `8x8` (encoder y decoder) sobre `mejora1`
+       (~1.78M parámetros reales construidos).
+  5. `VAE_complex1 (z=256)`:
+     - Versión variacional probabilística (`z_mean`, `z_log_var`, capa `Sampling`,
+       regularización KL hacia $\mathcal{N}(0, I)$) con latente vectorial `256`.
+       ~4.83M parámetros. En evaluación usa `z_mean` (determinista).
+  6. `VAE_complex2 (z=64, β=1)` y `VAE_complex2 (z=32, β=1)`:
+     - Igual arquitectura VAE pero comprimiendo mucho más el cuello de botella
+       (4x y 8x menos dimensiones latentes) para estudiar el compromiso entre
+       compresión y fidelidad.
+  7. `Control sin adversario (mejora4), lote 64`:
+     - Fine-tuning de `VAE_complex1 (z=256)` durante 10 épocas con `BATCH_SIZE=64`
+       y peso adversarial `ADV_WEIGHT = 0` (solo reconstrucción + KL). Sirve de
+       control exacto para aislar el efecto del discriminador.
+  8. `VAE-GAN (mejora4), lote 64`:
+     - Igual que el control, pero entrenado junto a un discriminador PatchGAN
+       `8x8` (`ADV_WEIGHT = 0.02`, incluyendo muestras del prior). Sus fotogramas
+       se cargan precalculados desde `outputs/frames/`.
+
+  Nota técnica sobre la carga de capas custom (celdas 12 y 13):
+  - Se registran `@register_keras_serializable` para `Sampling` (paquete `vae`),
+    `CBAMBlock` y `SelfAttention2D` (paquete `MejorasAE`).
+  - Detalle muy importante en `SelfAttention2D.build()`: construye explícitamente
+    sus 4 subcapas `Conv2D` (`query`, `key`, `value`, `out`) dentro de `build()`
+    para que Keras pueda restaurar correctamente sus pesos al cargar el `.keras`.
+
+3.3 Arquitecturas de los jueces externos (evaluación perceptual e identidad)
+  a) Evaluador de realismo global (FID con **Inception-v3**):
+     - Usa `torchmetrics.image.fid.FrechetInceptionDistance(feature=2048)` en
+       PyTorch sobre GPU.
+     - Extrae vectores de `2048` características de la última capa de pooling de
+       Inception-v3 para los 39 fotogramas intermedios (`1:-1`, excluyendo los
+       extremos A y B) de los 24 pares (`24 x 39 = 936` fotogramas por método) y
+       los compara con `1,000` caras reales de `test[1000:2000]`.
+     - Calcula la distancia de Fréchet exacta mediante descomposición espectral
+       simétrica (`eigh`/`eigvalsh`) para permitir un bootstrap ultrarrápido sin
+       recorrer Inception varias veces.
+  b) Evaluador de identidad facial (**FaceNet — `InceptionResnetV1`**):
+     - Red preentrenada en **VGGFace2** (`facenet-pytorch`, modo `eval()`).
+     - Cómo prepara las imágenes: convierte las caras `64x64` a tensores PyTorch,
+       las reescala a **`160x160`** con interpolación bicúbica, las normaliza con
+       `(x - 127.5) / 128.0` al rango `[-1, 1]` y normaliza L2 el embedding de
+       salida para que el producto escalar sea exactamente la similitud coseno en
+       `[-1, 1]`.
+     - Importante: como trabaja con caras pequeñas reescaladas desde `64x64`, sus
+       valores absolutos son más bajos que en fotos HD, pero son muy útiles para
+       comparar métodos entre sí dentro del mismo notebook.
+
+3.4 Definición sencilla de las métricas calculadas
+  Bloque 1 — Métricas de morphing:
+  - **FID fotogramas (+ SE bootstrap)**: realismo de la distribución de los 936
+    fotogramas intermedios respecto a 1,000 caras reales (menor es mejor). El
+    error estándar (SE) se calcula remuestreando los 24 pares `N_BOOT_FRAMES=30`
+    veces.
+  - **Uniformidad (CV)**: coeficiente de variación (`std / mean`) del cambio L1
+    entre fotogramas consecutivos. Mide si la transformación avanza a velocidad
+    constante (`0` = ritmo perfectamente uniforme).
+  - **Salto máximo**: razón `max(cambio) / mean(cambio)` entre pasos consecutivos.
+    Detecta "tirones" o cambios bruscos en mitad de la secuencia (`1.0` = sin
+    saltos).
+  - **Nitidez punto medio**: cociente entre la varianza del Laplaciano en el
+    punto medio ($\alpha = 0.5$) y la media de la nitidez en los extremos. Mide
+    si la cara intermedia se emborrona (`< 1`) o añade bordes artificiales (`> 1`).
+  - **Norma punto medio**: solo para modelos con latente cargado; cociente entre
+    $\|z_{0.5}\|$ y el promedio de las normas de los extremos. En interpolación
+    lineal sobre una esfera alta-dimensional tiende a caer cerca de `1/sqrt(2) ≈
+    0.707` (en VAEs sale `~0.71–0.72`; en AEs `~0.81–0.88`).
+  - **Error extremos (MSE)**: error cuadrático medio entre los fotogramas en
+    $\alpha = 0, 1$ y las caras reales A y B. Mide cuánta fidelidad se pierde al
+    codificar y decodificar.
+
+  Bloque 2 — Métricas de curva de identidad (FaceNet):
+  - **Identidad extremos**: promedio de `sim(frame_0, A)` y `sim(frame_40, B)`.
+    En clásicos es `1.000` por construcción.
+  - **Punto de cruce ($\alpha^*$)**: valor interpolado de $\alpha$ donde `sim_B`
+    supera a `sim_A`. Idealmente cerca de `0.50` (cambio equilibrado a mitad del
+    vídeo).
+  - **Identidad punto medio**: `0.5 * (sim_A(0.5) + sim_B(0.5))`. Indica cuánto
+    se parece la cara intermedia a ambas identidades de partida.
+  - **Monotonía (Spearman)**: promedio de `-Spearman(alpha, sim_A)` y
+    `+Spearman(alpha, sim_B)`. Mide si la identidad A cae y la B sube de forma
+    suave y sin retrocesos (`1.0` = perfectamente monótono).
+
+  Inferencia estadística:
+  - Para cada métrica se calcula la diferencia pareada por par (`método - Sinkhorn`)
+    y su **IC al 95% por bootstrap (`N_BOOT_PAIRS = 2000` remuestreos)**; se marca
+    `¿distinguible? = sí` si el intervalo excluye el cero.
+
+
+4. INFORMACIÓN IMPORTANTE Y DETALLES TÉCNICOS CLAVE
+--------------------------------------------------------------------------------
+- Hardware y coexistencia TensorFlow + PyTorch:
+    * Ejecutado en local sobre una **NVIDIA GeForce RTX 3050 Laptop GPU** (~2.1 GB
+      libres asignados a TF).
+    * Se activa explícitamente `tf.config.experimental.set_memory_growth(gpu, True)`
+      antes de cargar modelos para que TensorFlow no acapare toda la VRAM y deje
+      memoria libre a PyTorch (Inception-v3 para FID y FaceNet).
+- Referencias base de calibración para interpretar FaceNet:
+    * Similitud media entre **dos personas distintas** (los 24 pares A vs B):
+      **`0.066`** (rango de `-0.238` a `0.369`).
+    * Similitud entre una cara real A y su propia reconstrucción en cada modelo:
+      oscila entre `0.631` (`mejora3`), `0.627` (`AE_complex2_VGG`), `0.617`
+      (control `mejora4`), `0.611` (`VAE_complex1`), `0.602` (`mejora1`), `0.573`
+      (`VAE-GAN`), `0.545` (`mejora2`), `0.426` (`VAE_complex2 z=64`) y `0.341`
+      (`VAE_complex2 z=32`).
+- Trampas importantes al leer las métricas (advertidas explícitamente):
+    1. **FID e identidad favorecen la doble exposición**: la mezcla directa saca
+       el mejor FID (`71.13`) y la mejor identidad en el punto medio (`0.471`)
+       porque superpone píxeles reales de A y B sin perder textura ni rasgos, y
+       FaceNet reconoce a ambas personas superpuestas a la vez.
+    2. **Nitidez alta ≠ buena calidad**: Sinkhorn OT obtiene `1.240` (superior a
+       los propios extremos) porque sus artefactos de deformación y bordes
+       duplicados inflan la varianza del Laplaciano.
+    3. **Checkpoints de `mejora2 (CBAM)` degradados**: en este notebook saca
+       `MSE extremos = 0.017` y `FID = 133.54` (muy por detrás de sus cifras en
+       el notebook de entrenamiento), con imágenes desvaídas; sus cifras se
+       descartan como referencia fiable.
+
+
+5. RESULTADOS DETALLADOS
+--------------------------------------------------------------------------------
+5.1 Tabla completa de métricas de morphing (24 pares, 41 pasos, lineal)
+
+  Método                           | FID (±SE)     | Unif(CV) | Salto | Nitid | Norma | MSE ext
+  ---------------------------------|---------------|----------|-------|-------|-------|--------
+  Mezcla directa                   |  71.13 (±4.5) |  0.008   | 1.018 | 0.514 |   -   | 0.000
+  Clásico (Sinkhorn OT) [Ref]      |  77.59 (±5.3) |  0.154   | 1.486 | 1.240 |   -   | 0.000
+  Control sin adv. (mejora4, b64)  |  98.33 (±4.0) |  0.200   | 1.276 | 0.627 |   -   | 0.005
+  AE_complex2_VGG                  |  98.75 (±4.7) |  0.168   | 1.221 | 0.624 | 0.813 | 0.005
+  VAE_complex1 (z=256)             |  99.19 (±3.8) |  0.170   | 1.228 | 0.631 | 0.719 | 0.005
+  mejora1 (cuello espacial)        | 101.76 (±3.9) |  0.120   | 1.163 | 0.615 | 0.870 | 0.005
+  mejora3 (autoatención)           | 102.13 (±4.3) |  0.117   | 1.160 | 0.618 | 0.883 | 0.005
+  VAE-GAN (mejora4, b64)           | 102.91 (±4.6) |  0.183   | 1.254 | 0.622 |   -   | 0.006
+  VAE_complex2 (z=64, β=1)         | 120.83 (±4.1) |  0.123   | 1.172 | 0.568 | 0.718 | 0.009
+  VAE_complex2 (z=32, β=1)         | 121.99 (±4.4) |  0.121   | 1.189 | 0.598 | 0.714 | 0.012
+  mejora2 (CBAM) [*]               | 133.54 (±5.4) |  0.076   | 1.131 | 0.518 | 0.824 | 0.017
+
+  Hallazgos estadísticos clave frente a Sinkhorn OT (bootstrap IC 95%):
+  - **Salto máximo**: TODOS los modelos neuronales tienen un salto máximo
+    significativamente MENOR que Sinkhorn (`Δ` entre `-0.210` y `-0.356`, IC
+    siempre `< 0`), es decir, transiciones sin tirones bruscos.
+  - **Uniformidad (CV)**: `mejora1` (`-0.034`), `mejora3` (`-0.037`) y los dos
+    `VAE_complex2` (`-0.031` y `-0.033`) son significativamente más uniformes que
+    Sinkhorn; `AE_complex2_VGG`, `VAE_complex1` y `VAE-GAN` son indistinguibles
+    de Sinkhorn; el control de `mejora4` es ligeramente menos uniforme (`+0.046`).
+  - **FID fotogramas y error en extremos**: todos los modelos neuronales quedan
+    significativamente por detrás de Sinkhorn (`ΔFID` entre `+20.7` y `+55.9`,
+    `MSE` `0.005–0.017` vs `0.000`). Entre Mezcla directa y Sinkhorn, la
+    diferencia de FID (`-6.46`, IC `[-11.69, 2.40]`) NO es distinguible.
+  - **Pares fáciles vs difíciles**: la ventaja de uniformidad de los modelos con
+    cuello espacial (`mejora1`, `mejora3`) y la caída de nitidez relativa se
+    mantienen de forma consistente tanto en los 12 pares fáciles como en los 12
+    difíciles.
+
+5.2 Tabla completa de curva de identidad (FaceNet)
+
+  Método                           | Id. ext | Cruce α* | Id. medio | Monotonía
+  ---------------------------------|---------|----------|-----------|----------
+  Mezcla directa                   |  1.000  |  0.499   |   0.471   |   0.980
+  Clásico (Sinkhorn OT) [Ref]      |  1.000  |  0.473   |   0.310   |   0.934
+  AE_complex2_VGG                  |  0.632  |  0.513   |   0.325   |   0.967
+  mejora3 (autoatención)           |  0.610  |  0.560   |   0.306   |   0.952
+  Control sin adv. (mejora4, b64)  |  0.609  |  0.526   |   0.323   |   0.959
+  VAE_complex1 (z=256)             |  0.603  |  0.523   |   0.321   |   0.964
+  mejora1 (cuello espacial)        |  0.588  |  0.485   |   0.288   |   0.949
+  VAE-GAN (mejora4, b64)           |  0.567  |  0.531   |   0.292   |   0.941
+  mejora2 (CBAM) [*]               |  0.537  |  0.513   |   0.296   |   0.940
+  VAE_complex2 (z=64, β=1)         |  0.405  |  0.541   |   0.240   |   0.847
+  VAE_complex2 (z=32, β=1)         |  0.333  |  0.446   |   0.154   |   0.789
+
+  Hallazgos estadísticos en identidad frente a Sinkhorn OT (IC 95%):
+  - **Identidad en extremos**: todos los generativos pierden respecto al `1.000`
+    exacto de Sinkhorn (`Δ` entre `-0.368` en `AE_complex2_VGG` y `-0.667` en
+    `VAE_complex2 z=32`).
+  - **Identidad en punto medio**: los mejores generativos (`AE_complex2_VGG`
+    `0.325`, control `0.323`, `VAE_complex1` `0.321`, `mejora3` `0.306`) son
+    **estadísticamente indistinguibles** de Sinkhorn (`0.310`), pese a partir de
+    extremos reconstruidos (~0.60 frente a 1.00). Solo `VAE_complex2` (`z=64` y
+    `z=32`) cae de forma significativa (`0.240` y `0.154`).
+  - **Monotonía**: `AE_complex2_VGG` (`0.967`) es incluso **significativamente
+    más monótono** que Sinkhorn (`0.934`, IC `[0.002, 0.066]`), y `VAE_complex1`
+    (`0.964`) queda al borde (`[-0.002, 0.060]`). En cambio, `VAE_complex2` cae
+    claramente (`0.847` y `0.789`).
+
+5.3 Resultados cualitativos (secuencias visuales en 9 pasos, par fácil y difícil)
+  - **Mezcla directa**: doble exposición evidente (dos narices, ojos fantasma),
+    especialmente severa en el par difícil con cambio de pose/sexo.
+  - **Sinkhorn OT**: desplaza algo el contorno, pero deja rasgos duplicados y
+    bloques en las zonas intermedias.
+  - **Grupo líder generativo (`AE_complex2_VGG`, `mejora1`, `mejora3`,
+    `VAE_complex1` y control de `mejora4`)**: generan **una sola cara intermedia
+    coherente, natural y sin *ghosting*** de principio a fin, aunque con menor
+    nitidez y ligera pérdida de detalle en los extremos.
+  - **`VAE_complex2` (`z=64` y `z=32`)**: caras notablemente más genéricas y
+    menos fieles a la identidad real de A y B.
+  - **VAE-GAN (`mejora4`)**: ligeramente más contraste aparente, pero tonos más
+    saturados y pequeños artefactos en rasgos; empeora ligeramente respecto a su
+    propio control sin discriminador.
+  - **`mejora2 (CBAM)`**: desvaída y con muy poco contraste a lo largo de toda la
+    secuencia (confirmando el problema de sus checkpoints).
+
+
+6. CONCLUSIONES, LIMITACIONES Y SIGUIENTE PASO
+--------------------------------------------------------------------------------
+Conclusiones principales:
+  1. **Brecha entre métricas automáticas y calidad perceptual real**: los métodos
+     clásicos ganan en FID e identidad porque copian píxeles reales y no necesitan
+     entrenamiento (`0.2 s` vs `30–50 min` de GPU), pero visualmente fallan al
+     producir doble exposición y artefactos geométricos que FID/FaceNet no
+     castigan.
+  2. **La verdadera ventaja de los modelos generativos es la coherencia facial**:
+     el bloque líder (`AE_complex2_VGG`, `VAE_complex1`, `mejora1`, `mejora3` y
+     el control de `mejora4`) forma un empate técnico sólido (`FID ~98–102`,
+     `identidad extremos ~0.59–0.63`, `monotonía ~0.95–0.97`) y produce morphings
+     suaves con una única cara plausible en todo el recorrido.
+  3. **Comprimir demasiado el latente pasa factura**: bajar a `z = 64` o `z = 32`
+     degrada gravemente la identidad (`0.60 -> 0.41 -> 0.33`), el FID (`99 -> 122`)
+     y la monotonía (`0.96 -> 0.79`).
+  4. **El ajuste adversarial de `mejora4` no compensa**: queda por detrás de su
+     propio control sin discriminador en FID (`102.9` vs `98.3`), identidad
+     (`0.567` vs `0.609`) y monotonía (`0.941` vs `0.959`).
+
+Limitaciones reconocidas:
+  - Muestra acotada a 24 pares y una única semilla por arquitectura entrenada.
+  - Resolución `64x64` (FaceNet requiere reescalar a `160x160`).
+  - No incluye todavía el modelo de difusión (`diffusion_generator`) ni reevalúa
+    un checkpoint reparado de `mejora2`.
+
+Siguiente paso natural:
+  - Exportar los morphings del modelo de difusión sobre `eval_pairs.json` con
+    forma `(24, 41, 64, 64, 3)` (`uint8`) en `outputs/frames/` para incorporarlo
+    directamente a esta misma comparativa y comprobar si logra combinar la
+    coherencia generativa con un FID mucho más bajo.
