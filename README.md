@@ -51,6 +51,7 @@ morphing/
 ├── evaluacion/                  # Comparativa cuantitativa/visual y direcciones semánticas
 ├── gif/                         # Ejemplos animados de morphing
 ├── paper/                       # Paper (PDF y fuente LaTeX)
+├── presentacion/                # Presentación (PPTX y PDF)
 ├── data/                        # Dataset CelebA y procesados (no versionado)
 ├── outputs/                     # Salidas auxiliares
 ├── requirements.txt             # Dependencias de Python
