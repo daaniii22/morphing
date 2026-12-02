@@ -50,11 +50,14 @@ morphing/
 ├── mejoras_autoencoders/        # Hoja de ruta, mejoras 1–4 y difusión (+ checkpoints/)
 ├── evaluacion/                  # Comparativa cuantitativa/visual y direcciones semánticas
 ├── gif/                         # Ejemplos animados de morphing
+├── paper/                       # Paper (PDF y fuente LaTeX)
 ├── data/                        # Dataset CelebA y procesados (no versionado)
 ├── outputs/                     # Salidas auxiliares
 ├── requirements.txt             # Dependencias de Python
 └── LICENSE                      # Licencia MIT
 ```
+
+**Checkpoints:** los pesos entrenados (`checkpoints*/`) no están en el repositorio. Se pueden descargar desde [esta carpeta de Drive](https://drive.google.com/drive/folders/1l_jaumVsY4rj_hjNR33sN8rfZQ57O7JH?usp=sharing).
 
 ---
 
