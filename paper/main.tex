@@ -1,0 +1,471 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}          % Times para texto y matematicas
+\usepackage{microtype}
+\usepackage{indentfirst}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage{titlesec}
+\newif\ifusechangepage
+\IfFileExists{changepage.sty}{\usechangepagetrue}{\usechangepagefalse}
+\ifusechangepage
+  \usepackage{changepage}        % adjustwidth para Abstract/Keywords
+\else
+  \newenvironment{adjustwidth}[2]{%
+    \begin{list}{}{\setlength{\leftmargin}{#1}\setlength{\rightmargin}{#2}%
+      \setlength{\topsep}{0pt}\setlength{\partopsep}{0pt}\setlength{\parsep}{0pt}}%
+      \item\relax}{\end{list}}
+\fi
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
+\usepackage{xcolor}
+\usepackage{hyperref}          % mejor cargarlo casi al final
+\hypersetup{hidelinks}
+
+\titleformat{\section}{\normalfont\large\bfseries}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalfont\normalsize\bfseries}{\thesubsection.}{0.5em}{}
+
+\captionsetup[table]{name=Table,labelfont=normalfont,textfont=normalfont,justification=centering,labelsep=colon,position=top}
+\captionsetup[figure]{name=Fig.,labelfont=normalfont,textfont=normalfont,justification=centering,labelsep=colon,position=bottom}
+
+\setlength{\parindent}{1.25em}
+\setlength{\parskip}{0pt}
+\setlength{\emergencystretch}{1.5em}
+
+\begin{document}
+
+\begin{flushright}
+\footnotesize
+Algorithms and Architectures for Image Processing\\
+Morphing with Generative Models\\
+Universidad Polit\'ecnica de Madrid (ETSISI)
+\end{flushright}
+
+\vspace{0.6em}
+
+\begin{center}
+{\LARGE\bfseries A Controlled Empirical Comparison of Generative Architectures for Facial Morphing\par}
+\vspace{0.9em}
+Daniel Moraleda S\'anchez$^{1}$, David Santiago Ruiz$^{1}$\\[0.3em]
+$^{1}$Universidad Polit\'ecnica de Madrid, ETSISI, Ctra.\ de Valencia Km.\ 7, Madrid, Spain.
+\end{center}
+
+\vspace{0.8em}
+
+\begin{adjustwidth}{1.25em}{1.25em}
+\textbf{Abstract.} This paper presents a controlled empirical comparison of deep generative architectures against classical pixel-level and optimal-transport baselines for progressive facial morphing. Direct pixel cross-dissolve and Sinkhorn OT preserve the endpoints exactly, but they suffer from ghosting (double exposure) and blur or artifacts, respectively, under pose or gender changes. Generative models, in contrast, map portraits onto continuous latent spaces whose quality depends on bottleneck capacity, loss formulation, and sampling paradigm. Experiments were conducted on the aligned CelebA dataset ($64 \times 64$ RGB; $60{,}000$ training, $5{,}000$ validation, and $10{,}000$ test images), evaluating deterministic autoencoders, structural extensions (Spatial Bottleneck, Convolutional Block Attention Module (CBAM), and Self-Attention), variational autoencoder (VAE) sweeps over the latent dimension $z$ and the weight $\beta$, VAE-GAN, denoising diffusion, and the classical baselines. Results show that a $256$-dimensional latent space trained with a VGG16 perceptual loss produces coherent single-face transitions without ghosting, achieving reconstruction Fr\'echet Inception Distance (FID) $\approx 61$ and Spearman monotonicity $0.949$--$0.967$ across non-adversarial $256$-d models. Relative to the flat $256$-d perceptual autoencoder (\texttt{AE\_complex2\_VGG}), the Spatial Bottleneck reduces the parameter count by $55.6\%$ (to $1.68\text{M}$) at comparable quality. Diffusion ($40{,}000$ training images) achieves the lowest generation FID ($37.24$) but degrades under deterministic $50$-step DDIM inversion ($\mathrm{FID} = 83.20$) within a limited computational budget.
+\end{adjustwidth}
+
+\vspace{0.5em}
+
+\begin{adjustwidth}{1.25em}{1.25em}
+\textbf{Keywords:} Face morphing, Generative models, Variational autoencoders, GAN, Diffusion models, Optimal transport, Perceptual loss, Latent space interpolation.
+\end{adjustwidth}
+
+\vspace{0.8em}
+
+\section{Introduction}
+\label{sec:intro}
+
+Facial morphing synthesizes smooth, visually plausible transitions between two real portrait images $A$ and $B$. It supports applications in digital media production, entertainment, and synthetic dataset augmentation, and it is also studied as a vulnerability of biometric systems~\cite{wolberg1998,scherhag2019}. Classical morphing pipelines operate directly in image space through linear pixel cross-dissolve, landmark-driven geometric warping, or regularized discrete optimal transport (OT) computed with the Sinkhorn algorithm~\cite{cuturi2013}. Pixel-level blending and OT preserve the endpoints $A$ and $B$ with zero reconstruction error, but they share a structural limitation: when the source and target faces differ substantially in horizontal head rotation (\emph{yaw}), facial expression, hairstyle, intermediate frames display ghosting, blurred contours, and duplicated facial features~\cite{scherhag2019,makrushin2017}.
+
+To overcome pixel-space superposition, modern approaches project faces onto continuous low-dimensional manifolds learned by deep neural networks and interpolate along latent trajectories. Deterministic convolutional autoencoders (AE) learn compact encodings of face images~\cite{masci2011}, while the structural similarity index (SSIM)~\cite{wang2004} and perceptual losses computed from pretrained VGG16 features~\cite{simonyan2015,johnson2016} mitigate the over-smoothing typical of pixelwise $L_1$ or $L_2$ objectives. Variational autoencoders (VAE)~\cite{kingma2014} and $\beta$-VAE formulations~\cite{higgins2017} regularize the latent posterior toward an isotropic Gaussian prior $\mathcal{N}(0, I)$, which reduces empty regions in the latent space and enables both sampling and spherical interpolation (SLERP)~\cite{white2016}.
+
+Further architectural refinements include spatial bottlenecks, the convolutional block attention module (CBAM)~\cite{woo2018}, and non-local self-attention~\cite{zhang2019} to capture long-range dependencies across the face. Adversarial hybrids such as VAE-GAN~\cite{larsen2016} add a PatchGAN discriminator~\cite{isola2017} to sharpen high-frequency textures. Finally, denoising diffusion probabilistic models (DDPM)~\cite{ho2020}, combined with cosine noise schedules~\cite{nichol2021} and the deterministic sampler of denoising diffusion implicit models (DDIM)~\cite{song2021}, permit both high-fidelity unconditional generation and noise-space inversion, which can be exploited for facial interpolation.
+
+Despite this progress, the literature typically evaluates individual generative families in isolation, across heterogeneous datasets, resolutions, preprocessing pipelines, and evaluation metrics, which makes it difficult to isolate the contribution of bottleneck capacity, architectural modules, and loss design. Moreover, benchmarking morphing methods automatically raises an evaluation paradox: classical baselines require no training and execute in $< 1\text{ s}$ on CPU (compared with $30$--$135\text{ min}$ of GPU training for generative models), yet they suffer from geometric issues. Aggregate distribution metrics such as the Fr\'echet Inception Distance (FID)~\cite{heusel2017} and midpoint identity similarity measured with FaceNet~\cite{schroff2015,cao2018} can fail to penalize, or even favor, classical pixel superposition. A double-exposed frame retains sharp textures from both endpoints simultaneously, so it can obtain high biometric cosine similarity to both $A$ and $B$ at $\alpha = 0.5$ even though it is not perceptually a valid single face. In addition, many benchmarks do not stratify pairs into geometrically aligned, attribute-matched transitions and challenging pairs.
+
+To address this gap, we evaluate all architectural paradigms on a unified convolutional backbone, with fixed dataset splits and a shared stratified benchmark. Under a controlled $64 \times 64$ CelebA setup, we hypothesize that (H1) bottleneck capacity and perceptual loss govern reconstruction fidelity and morphing quality more strongly than residual blocks, attention modules, or adversarial fine-tuning, and that (H2) classical metrics alone fail to penalize pixel-level double exposure. The objectives of this research are (a) to quantify how latent capacity, structural refinements, and generative paradigms (AE, VAE, VAE-GAN, and DDPM/DDIM) affect reconstruction quality (mean squared error (MSE), SSIM, FID) and unconditional prior generation; (b) to compare generative and classical morphing methods across fixed easy and hard face pairs identity metrics, together with a direct comparison between linear (LERP) and spherical (SLERP) interpolation; and (c) to assess the semantic structure of the learned VAE latent spaces through linear attribute editing across five CelebA attributes (\texttt{Smiling}, \texttt{Eyeglasses}, \texttt{Male}, \texttt{Blond\_Hair}, and \texttt{Heavy\_Makeup}). Scaling to high resolutions ($\geq 256 \times 256$) and training foundational latent diffusion models are beyond the scope of this paper and are left for future work.
+
+Our experimental progression follows a causal chain: we first establish latent capacity ($z$) and perceptual regularization ($L_1 + \text{SSIM} + \text{VGG16}$) on deterministic autoencoders, then evaluate bottleneck efficiency and attention modules, next introduce variational and adversarial latent regularization (VAE and VAE-GAN), and finally contrast an iterative diffusion paradigm (DDPM/DDIM) without a compressive bottleneck. The rest of the paper is organized as follows: Section~\ref{sec:methods} describes the dataset, model architectures, and mathematical formulation; Section~\ref{sec:results} presents and discusses the experimental results; and Section~\ref{sec:conclusions} summarizes the conclusions.
+
+
+\section{Method}
+\label{sec:methods}
+
+\subsection{Dataset, Preprocessing, and Evaluation Protocol}
+
+All experiments were conducted on the aligned CelebA dataset~\cite{liu2015}, whose images ($178 \times 218$ px) come with $40$ binary attribute annotations, official split indices, and five facial landmarks. Using a fixed seed, we subsampled $60{,}000$ images from the official training partition, $5{,}000$ from the validation partition, and $10{,}000$ from the test partition. Each portrait was cropped with a fixed $148 \times 148$ px square centered on the face and resized with bicubic interpolation to $64 \times 64$ RGB (Fig.~\ref{fig:preprocessing}). Pixel intensities were scaled to $[0, 1]$ for the autoencoders (AE), variational autoencoders (VAE), and VAE-GAN, which end in a sigmoid output layer, and to $[-1, 1]$ for the diffusion model. Table~\ref{tab:dataset_protocol} summarizes the complete configuration.
+
+\begin{table}[htbp]
+\centering
+\caption{Main configuration of the dataset splits, preprocessing, and evaluation protocol.}
+\label{tab:dataset_protocol}
+\small
+\begin{tabular}{@{}p{0.30\linewidth}p{0.66\linewidth}@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value / specification} \\
+\midrule
+Source dataset & Aligned CelebA ($178 \times 218$ px, $40$ attributes, $5$ landmarks) \\
+Splits (train / val / test) & $60{,}000$ / $5{,}000$ / $10{,}000$ ($40{,}000$-image training subset for diffusion) \\
+Preprocessing & Fixed $148 \times 148$ px crop; bicubic resize to $64 \times 64$ RGB \\
+Normalization & $[0, 1]$ for AE/VAE/VAE-GAN; $[-1, 1]$ for diffusion \\
+Seeds & $42$ (preprocessing); $1234$ (modeling and evaluation) \\
+FID protocol & $1{,}000$ generated vs.\ $1{,}000$ real test images; $2{,}048$-d Inception features \\
+FID floor (real val.\ vs.\ test) & $21.77$ \\
+Morphing pairs & $24$ disjoint test pairs ($12$ easy, $12$ hard); $41$ steps $\alpha \in [0, 1]$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/preprocessing_01_decisiones_principales.png}
+\caption{Eight faces from the training split after the fixed square crop and resizing to $64 \times 64$ RGB.}
+\label{fig:preprocessing}
+\end{figure}
+
+Distributional quality was measured with the Fr\'echet Inception Distance (FID)~\cite{heusel2017}, computed with TorchMetrics on $2{,}048$-d Inception features. We compared $1{,}000$ reconstructed or generated images (reconstructions of the first $1{,}000$ test images) against $1{,}000$ disjoint real test images. Under this protocol, the real-data floor between the validation and test splits is $21.77$. Because $1{,}000$ samples are fewer than the $2{,}048$ feature dimensions, absolute FID values are biased upward and are comparable only within this study.
+
+For morphing evaluation, a fixed benchmark of $24$ disjoint pairs was sampled from the remaining test images (excluding the $2{,}000$ used for FID), without identity repetition. Head yaw was estimated from the facial landmarks as $\text{yaw} = (x_{\text{nose}} - x_{\text{eye\_mid}}) / (x_{\text{right\_eye}} - x_{\text{left\_eye}})$, where $x_{\text{eye\_mid}} = \frac{1}{2}(x_{\text{left\_eye}} + x_{\text{right\_eye}})$ is the inter-ocular midpoint. Twelve \emph{easy} pairs share gender, smiling state, and hair-color category, contain no eyeglasses or hats, and satisfy $|\Delta\text{yaw}| \le 0.08$ (mean $0.05$). Twelve \emph{hard} pairs have opposite gender and $|\Delta\text{yaw}| \ge 0.30$ (mean $0.53$). Each trajectory is discretized into $41$ uniform steps $\alpha \in [0, 1]$, which includes the exact midpoint $\alpha = 0.5$. Models were implemented in Keras/TensorFlow, while the FID and FaceNet~\cite{schroff2015,cao2018} evaluations (\texttt{InceptionResnetV1} pretrained on VGGFace2) ran in PyTorch. Training hardware varied across models (Apple Silicon, a laptop GPU, and Colab T4/L4 GPUs); code and configurations are available in the project repository~\cite{repo2026}.
+
+\subsection{Model Families and Classical Baselines}
+
+To isolate the impact of architectural design and latent regularization, all autoencoder and variational models share a convolutional backbone (Fig.~\ref{fig:pipeline}). The encoder stacks four blocks of bias-free $4 \times 4$ stride-$2$ convolution, batch normalization, and LeakyReLU($0.2$) with widths $(32, 64, 128, 256)$, reducing the input to a $4 \times 4 \times 256$ map. In the flat-bottleneck variants, a flattened $4{,}096$-unit vector feeds either a dense latent layer of dimension $z$ with $L_2$ weight decay ($10^{-5}$) for the AEs, or two dense heads (mean and log-variance) followed by reparameterized sampling for the VAEs. The decoder mirrors this path: a dense projection to $4 \times 4 \times 256$ (followed by batch normalization and LeakyReLU($0.2$)), four stages of $2\times$ bilinear upsampling followed by a bias-free $3 \times 3$ convolution, batch normalization, and LeakyReLU($0.2$) with widths $(256, 128, 64, 32)$, and a final three-channel sigmoid convolution. Upsampling followed by convolution avoids the checkerboard artifacts of transposed convolutions~\cite{odena2016}.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    node distance=0.45cm and 0.65cm,
+    box/.style={rectangle, draw=black, thick, rounded corners=2pt, align=center, font=\scriptsize, minimum height=0.85cm, inner sep=4pt, fill=white},
+    arr/.style={-{Stealth[length=2mm]}, thick, black}
+]
+\node[box] (data) {CelebA $64{\times}64$\\($60\text{k}/5\text{k}/10\text{k}$)};
+\node[box, right=of data] (enc) {Shared Backbone\\Encoder\\($64{\to}4{\times}4{\times}256$)};
+\node[box, right=of enc, yshift=1.3cm] (ae) {Deterministic AE\\Flat / Spatial / Attn.\\($z \in \{128,256,512\}$)};
+\node[box, right=of enc] (vae) {Variational (VAE)\\$z \in \{16,32,64,256\}$\\+ VAE-GAN (PatchGAN)};
+\node[box, right=of enc, yshift=-1.3cm] (diff) {Diffusion U-Net\\(DDPM/DDIM, $x_T$)};
+\node[box, below=1.15cm of enc] (classic) {Classical Baselines\\Cross-Dissolve\\\& Sinkhorn OT};
+\node[box, right=0.85cm of vae] (dec) {Decoder /\\Sampler +\\Interpolation};
+\node[box, right=of dec] (eval) {Common Benchmark\\FID, $24$ Pairs,\\FaceNet, Semantics};
+
+\draw[arr] (data) -- (enc);
+\draw[arr] (data) |- (classic);
+\draw[arr] (data) |- (diff);
+\draw[arr] (enc) |- (ae);
+\draw[arr] (enc) -- (vae);
+\draw[arr] (ae) -| (dec);
+\draw[arr] (vae) -- (dec);
+\draw[arr] (diff) -| (dec);
+\draw[arr] (dec) -- (eval);
+\draw[arr] (classic) -| (eval);
+\end{tikzpicture}}
+\caption{Experimental pipeline. Autoencoders and variational models share the convolutional backbone, whereas the diffusion U-Net is trained independently on the same data. All methods, including the classical baselines, are evaluated under a common protocol.}
+\label{fig:pipeline}
+\end{figure}
+
+Unless noted otherwise, all AE and VAE models were trained with Adam (initial learning rate $10^{-3}$), batch size $128$, and \texttt{EarlyStopping} on validation loss ($\text{patience} = 6$, restoring best weights); \texttt{AE\_complex1} used \texttt{ReduceLROnPlateau} (factor $0.5$, $\text{patience} = 3$, $\text{min\_lr} = 10^{-6}$) for $60$ epochs, whereas subsequent AE and VAE runs used cosine decay ($10^{-3} \to 10^{-5}$) for $30$ epochs. Within the deterministic family, we evaluated five configurations:
+\begin{itemize}
+\item \texttt{AE\_complex1} ($z = 128$, $2.74\text{M}$ parameters): baseline trained for $60$ epochs with \texttt{ReduceLROnPlateau}.
+\item \texttt{AE\_complex1\_latent} ($z = 256$, $3.79\text{M}$): doubles the latent size (compression ratio from $96{:}1$ to $48{:}1$); trained for $30$ epochs with cosine decay ($10^{-3} \to 10^{-5}$).
+\item \texttt{AE\_complex2} ($z = 256$, $5.36\text{M}$): adds a residual block (a single $3 \times 3$ convolution with zero-initialized batch-normalization $\gamma$, strictly internal to the encoder and decoder so that skip connections never bypass $z$) after every downsampling and upsampling stage.
+\item \texttt{AE\_complex2\_VGG} ($z = 256$, $3.79\text{M}$): removes the residual blocks (i.e., the architecture of \texttt{AE\_complex1\_latent}) and adds the VGG16 perceptual loss; the truncated VGG16 network ($\sim 0.26\text{M}$ frozen parameters) is discarded after training, incurring zero extra cost at inference.
+\item \texttt{AE\_complex3} ($z = 512$, $21.37\text{M}$): widths $(64, 128, 256, 512)$ with two convolutions per resolution, $8{:}1$ compression; trained with micro-batches of $32$ and $4\times$ gradient accumulation (so batch normalization computes statistics over $32$ images).
+\end{itemize}
+
+Starting from \texttt{AE\_complex2\_VGG}, the \emph{Spatial Bottleneck} replaces \texttt{Flatten} and the dense bottleneck layers (which accounted for $\sim 2.10\text{M}$ parameters) with a $1 \times 1$ convolution ($16$ channels, $L_2$ weight decay $10^{-5}$), producing a $4 \times 4 \times 16$ latent tensor, and a matching $1 \times 1$ decoder expansion followed by batch normalization and LeakyReLU($0.2$); this reduces parameters by $55.6\%$ ($3.79\text{M} \to 1.68\text{M}$), while each $4 \times 4$ cell already spans a $\sim 46 \times 46$ px receptive field after four stride-$2$ stages. Building upon this Spatial Bottleneck baseline, two attention variants retain the $4 \times 4 \times 16$ latent tensor. The \emph{CBAM} variant inserts convolutional block attention modules~\cite{woo2018} (reduction ratio $8$, kernel size $7$) at the $16 \times 16$ and $8 \times 8$ scales of the encoder and decoder ($1.71\text{M}$, $+1.58\%$). The \emph{Self-Attention} variant adds two SAGAN-style~\cite{zhang2019} \texttt{SelfAttention2D} blocks (one in the encoder and one in the decoder at $8 \times 8$, $64$ tokens), using bias-free $1 \times 1$ projections ($C/8$ channels for Q/K and $C/2$ for V) and a learnable residual scalar $\gamma$ initialized to $0$ ($y = x + \gamma\,\text{Attn}(x)$), totaling $1.78\text{M}$ built parameters ($1{,}782{,}901$).
+
+On the variational side, \texttt{VAE\_complex1} ($z = 256$, $\beta = 1$, $4.83\text{M}$) replaces the deterministic bottleneck of \texttt{AE\_complex2\_VGG} with Gaussian posterior heads, and \texttt{VAE\_complex2} runs two one-factor-at-a-time sweeps ($5$ new models): latent dimension $z \in \{16, 32, 64\}$ at fixed $\beta = 1$ (using \texttt{VAE\_complex1} as the $z = 256$ reference), and KL weight $\beta \in \{0.5, 1, 2\}$ at fixed $z = 32$. To fit VRAM limits, these $5$ new models used $2 \times 64$ gradient accumulation (batch-normalization statistics over micro-batches of $64$). At inference time (reconstruction, morphing, and attribute editing), all VAEs deterministically use the posterior mean $\mu(x)$ without sampling noise. The VAE-GAN is initialized from the pretrained \texttt{VAE\_complex1} and adds a PatchGAN discriminator ($3$ stride-$2$ $4 \times 4$ convolutional stages with $64$, $128$, and $256$ filters, LeakyReLU without batch normalization, and a final convolution producing an $8 \times 8 \times 1$ logit map; $0.66\text{M}$ parameters, discarded at inference for $4.83\text{M}$ effective parameters). It was fine-tuned for $10$ epochs with batch size $64$, no early stopping, Adam ($\beta_1 = 0.5$, generator learning rate cosine-decayed $10^{-4} \to 10^{-5}$, constant discriminator learning rate $10^{-4}$), and adversarial weight $\lambda_{\text{adv}} = 0.02$, and compared against a matched $\lambda_{\text{adv}} = 0$ control to isolate the discriminator effect from $10$ extra fine-tuning epochs with restarted learning rate and smaller batch size.
+
+Unlike the previous families, the diffusion model does not use the shared backbone. It is a $4$-level U-Net ($8.89\text{M}$ parameters, Fig.~\ref{fig:unet_arch}) with widths $(64, 128, 256, 256)$, \texttt{SiLU} activations, residual blocks with \texttt{GroupNorm} (up to $16$ groups, avoiding batch normalization because each minibatch mixes different noise levels $t$), Feature-wise Linear Modulation (FiLM)~\cite{perez2018} driven by a sinusoidal timestep embedding, dropout ($0.1$) at $16 \times 16$ and $8 \times 8$, and $4$-head self-attention at the $8 \times 8$ bottleneck. Unlike the autoencoders, U-Net concatenation skip connections are valid here because the latent code is the full-resolution noise tensor $x_T \in \mathbb{R}^{64 \times 64 \times 3}$ rather than a low-dimensional bottleneck. Using a cosine noise schedule ($T = 1000$, $s = 0.008$, $\beta_{\max} = 0.2$), it was trained on the $40{,}000$-image subset in \texttt{float32} without exponential moving average (EMA) using batch size $128$ in two phases ($30 + 40$ epochs) with AdamW (weight decay $10^{-4}$, gradient clipping $1.0$): phase~1 used cosine decay from $2 \times 10^{-4}$ ($\alpha = 0.05$), and phase~2 resumed from the best phase-1 weights with a restarted cosine decay from $5 \times 10^{-5}$. Morphs are obtained by deterministic DDIM inversion ($50$ steps, $\eta = 0$) of both endpoints to noise space $x_T$, SLERP interpolation of the noise codes, and DDIM decoding. The forward corruption schedule is shown in the project repository~\cite{repo2026}.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/diffusion_generator_02_arquitectura_parametros.png}
+\caption{Architecture of the $8{,}891{,}139$-parameter U-Net used for diffusion: four resolution stages, $8 \times 8$ multi-head self-attention, and residual blocks with FiLM timestep conditioning.}
+\label{fig:unet_arch}
+\end{figure}
+
+Two classical non-neural baselines complete the benchmark:
+\begin{enumerate}
+\item \emph{Cross-dissolve:} the convex combination $(1-\alpha)x_A + \alpha x_B$ in RGB pixel space.
+\item \emph{Sinkhorn OT:} each endpoint is converted to a normalized BT.601 luminance mass distribution; entropic OT is solved with $20$ iterations of convolutional Sinkhorn scaling using separable Gaussian kernels ($\text{reg} = 0.001 \times 64^2 = 4.096$, $\sigma = \sqrt{\text{reg}/2}$); the resulting forward and backward displacement fields are Gaussian-smoothed ($\text{OT\_SMOOTH} = 0.25$) and applied via symmetric bidirectional bilinear warping (\texttt{cv2.remap}), combined as $(1-\alpha)\,\text{warp}(A, \alpha) + \alpha\,\text{warp}(B, 1-\alpha)$, executing in $0.2\text{ s}$ on CPU for all $24$ pairs.
+\end{enumerate}
+
+Table~\ref{tab:hyperparams} summarizes the lineage, training configuration, and parameter counts of all evaluated neural models.
+
+\begin{table}[htbp]
+\centering
+\caption{Summary of model lineage, training hyperparameters, and parameter counts across all neural families.}
+\label{tab:hyperparams}
+\footnotesize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llllllll@{}}
+\toprule
+\textbf{Model / Family} & \textbf{Base} & \textbf{Latent} & \textbf{Loss} & \textbf{Optimizer \& LR} & \textbf{Batch (BN)} & \textbf{Epochs} & \textbf{Params} \\
+\midrule
+\texttt{AE\_complex1} & --- & $128$ & $L_1 + \text{SSIM}$ & Adam, $10^{-3}$ (RLROP) & $128$ ($128$) & $60$ & $2.74$M \\
+\texttt{AE\_complex1\_latent} & \texttt{AE\_complex1} & $256$ & $L_1 + \text{SSIM}$ & Adam, $10^{-3} \to 10^{-5}$ (Cos.) & $128$ ($128$) & $30$ & $3.79$M \\
+\texttt{AE\_complex2} & \texttt{AE\_complex1\_lat.} & $256$ & $L_1 + \text{SSIM}$ & Adam, $10^{-3} \to 10^{-5}$ (Cos.) & $128$ ($128$) & $30$ & $5.36$M \\
+\texttt{AE\_complex2\_VGG} & \texttt{AE\_complex1\_lat.} & $256$ & $+ \text{VGG16}$ & Adam, $10^{-3} \to 10^{-5}$ (Cos.) & $128$ ($128$) & $30$ & $3.79$M \\
+\texttt{AE\_complex3} (gray) & Wider backbone & $512$ & $+ \text{VGG16}$ ($3\times$) & Adam, $10^{-3} \to 10^{-5}$ (Cos.) & $4{\times}32$ ($32$) & $30$ & $21.37$M \\
+\addlinespace
+Spatial Bottleneck & \texttt{AE\_complex2\_VGG} & $4{\times}4{\times}16$ & $+ \text{VGG16}$ & Adam, $10^{-3} \to 10^{-5}$ (Cos.) & $128$ ($128$) & $30$ & $1.68$M \\
+\quad + CBAM & Spatial Bottleneck & $4{\times}4{\times}16$ & $+ \text{VGG16}$ & Adam, $10^{-3} \to 10^{-5}$ (Cos.) & $128$ ($128$) & $30$ & $1.71$M \\
+\quad + Self-Attention & Spatial Bottleneck & $4{\times}4{\times}16$ & $+ \text{VGG16}$ & Adam, $10^{-3} \to 10^{-5}$ (Cos.) & $128$ ($128$) & $30$ & $1.78$M \\
+\addlinespace
+\texttt{VAE\_complex1} & \texttt{AE\_complex2\_VGG} & $256$ & $+ \text{VGG16} + \text{KL}$ & Adam, $10^{-3} \to 10^{-5}$ (Cos.) & $128$ ($128$) & $30$ & $4.83$M \\
+\texttt{VAE\_complex2} ($5$ runs) & \texttt{VAE\_complex1} & $16,32,64$ & $+ \text{VGG16} + \beta\text{KL}$ & Adam, $10^{-3} \to 10^{-5}$ (Cos.) & $2{\times}64$ ($64$) & $30$ & $1.88$--$2.47$M \\
+\addlinespace
+VAE-GAN ($\lambda_{\text{adv}} \in \{0, 0.02\}$) & \texttt{VAE\_complex1} & $256$ & $+ \text{PatchGAN}$ & Adam ($\beta_1{=}0.5$), $10^{-4}$ & $64$ ($64$) & $10$ & $4.83$M (+$0.66$M) \\
+Diffusion U-Net & Standalone U-Net & $x_T$ ($64{\times}64{\times}3$) & Noise MSE & AdamW, $2{\times}10^{-4}$ / $5{\times}10^{-5}$ & $128$ (GN) & $30{+}40$ & $8.89$M \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Losses, Interpolation, and Metrics}
+
+Equations~\eqref{eq:full}--\eqref{eq:ddpm} define the training objectives (reconstruction and perceptual, variational, adversarial, and diffusion); Eq.~\eqref{eq:interp} defines linear (LERP) and spherical (SLERP) interpolation; and Eqs.~\eqref{eq:fid} and~\eqref{eq:semantic} define FID and the semantic editing selectivity.
+
+\begin{equation}
+\begin{split}
+\mathcal{L}_{\text{full}}(x, \hat{x}) ={}& 0.5\,L_1(x, \hat{x}) + 0.5\,\bigl(1 - \text{SSIM}(x, \hat{x})\bigr) \\
+&+ \lambda \sum_{l=1}^{2} \frac{1}{|\phi_l|}\|\phi_l(x) - \phi_l(\hat{x})\|_1
+\end{split}
+\label{eq:full}
+\end{equation}
+
+\begin{equation}
+\mathcal{L}_{\text{VAE}} = \mathcal{L}_{\text{full}}(x, \hat{x}) + \beta \cdot \frac{D_{\text{KL}}\bigl(q_\phi(z \mid x)\,\|\,\mathcal{N}(0, I)\bigr)}{12{,}288}
+\label{eq:vae}
+\end{equation}
+
+\begin{equation}
+\begin{aligned}
+\mathcal{L}_G &= \mathcal{L}_{\text{VAE}} + \frac{\lambda_{\text{adv}}}{2}\Bigl[\text{BCE}\bigl(D(\hat{x}), 1\bigr) + \text{BCE}\bigl(D(\tilde{x}), 1\bigr)\Bigr], \\
+\mathcal{L}_D &= \text{BCE}\bigl(D(x), 0.9\bigr) + \frac{1}{2}\Bigl[\text{BCE}\bigl(D(\hat{x}), 0\bigr) + \text{BCE}\bigl(D(\tilde{x}), 0\bigr)\Bigr]
+\end{aligned}
+\label{eq:gan}
+\end{equation}
+
+\begin{equation}
+\mathcal{L}_{\text{DDPM}} = \mathbb{E}_{x_0,\,\epsilon \sim \mathcal{N}(0, I),\,t}\Bigl[\bigl\|\epsilon - \epsilon_\theta(x_t, t)\bigr\|_2^2\Bigr]
+\label{eq:ddpm}
+\end{equation}
+
+\begin{equation}
+z_{\text{LERP}}(\alpha) = (1 - \alpha)\,z_A + \alpha\,z_B, \qquad z_{\text{SLERP}}(\alpha) = \frac{\sin\bigl((1 - \alpha)\theta\bigr)}{\sin\theta}\,z_A + \frac{\sin(\alpha\theta)}{\sin\theta}\,z_B
+\label{eq:interp}
+\end{equation}
+
+\begin{equation}
+\text{FID} = \|\mu_g - \mu_r\|_2^2 + \text{Tr}\!\left(\Sigma_g + \Sigma_r - 2\bigl(\Sigma_r^{1/2}\Sigma_g\Sigma_r^{1/2}\bigr)^{1/2}\right)
+\label{eq:fid}
+\end{equation}
+
+\begin{equation}
+d_m = \mu_+^{(m)} - \mu_-^{(m)}, \qquad \text{Sel}_m(\alpha) = \frac{|\Delta p_m(\alpha)|}{|\Delta p_m(\alpha)| + \text{Leak}_m(\alpha)}
+\label{eq:semantic}
+\end{equation}
+
+\noindent In Eq.~\eqref{eq:full}, $x$ and $\hat{x}$ are the real and reconstructed images, and $\phi_l$ are frozen ImageNet-pretrained VGG16 feature maps (\texttt{block1\_conv2} and \texttt{block2\_conv2}, normalized by the number of activation elements $|\phi_l|$) evaluated after rescaling inputs from $[0, 1]$ to $[0, 255]$ via \texttt{vgg16.preprocess\_input}; we use $\lambda = 0$ for the base loss and $\lambda = 10^{-4}$ for the perceptual variants. In Eq.~\eqref{eq:vae}, $q_\phi(z \mid x)$ is the diagonal Gaussian posterior and $D_{\text{KL}}$ denotes the Kullback--Leibler (KL) divergence, divided by the $64 \times 64 \times 3 = 12{,}288$ pixel elements so that $\beta$ is expressed relative to a per-element reconstruction loss. Because $\mathcal{L}_{\text{full}}$ combines $L_1$, SSIM, and VGG16 terms rather than a Gaussian pixel likelihood, Eq.~\eqref{eq:vae} is a regularized ELBO-like objective rather than a strict probabilistic evidence lower bound, and its $\beta$ values are not directly comparable with standard $\beta$-VAE scalings. In Eq.~\eqref{eq:gan}, $\tilde{x}$ denotes decoded prior samples $z \sim \mathcal{N}(0, I)$, BCE is binary cross-entropy computed on logits against the PatchGAN discriminator $D$ with one-sided label smoothing ($0.9$), $\lambda_{\text{adv}} \in \{0, 0.02\}$, and $\mathcal{L}_G$ updates both encoder and decoder. In Eq.~\eqref{eq:ddpm}, $x_t = \sqrt{\bar{\alpha}_t}\,x_0 + \sqrt{1 - \bar{\alpha}_t}\,\epsilon$ follows the cosine schedule and $\epsilon_\theta$ is the noise predictor, also used in clipped DDIM sampling and deterministic inversion. In Eq.~\eqref{eq:interp}, $z_A$ and $z_B$ are the endpoint codes (inverted noise $x_T$ for diffusion), separated by the angle $\theta = \arccos\bigl(\langle z_A, z_B\rangle / (\|z_A\|_2\|z_B\|_2)\bigr)$. In Eq.~\eqref{eq:fid}, $(\mu_g, \Sigma_g)$ and $(\mu_r, \Sigma_r)$ are the statistics of the $2{,}048$-d Inception-v3 features of generated and real images. In Eq.~\eqref{eq:semantic}, $d_m$ is the latent shift for attribute $m$ obtained from the positive and negative training latent means (the edit is $z' = z + \alpha d_m$), $\Delta p_m(\alpha)$ is the mean shift in target attribute probability predicted by an independent $4$-block convolutional classifier ($32, 64, 128, 256$ bias-free $3 \times 3$ layers + BN + ReLU + MaxPool, global average pooling, \texttt{Dropout(0.3)}, and $5$-unit sigmoid head; $391{,}141$ parameters; test area under the ROC curve (AUC) $0.964$--$0.997$) evaluated on $200$ disjoint test images (\texttt{test[2000:2200]}), and $\text{Leak}_m(\alpha)$ is the mean absolute probability change in the remaining four attributes. Both $\Delta p_m(\alpha)$ and FaceNet identity in semantic editing are measured relative to the unedited VAE reconstruction $\hat{x}(\alpha = 0)$.
+
+For morphing trajectories, \emph{frame FID} evaluates the $936$ intermediate frames ($39$ per pair, excluding endpoints $A$ and $B$, across all $24$ pairs) against $1{,}000$ disjoint real test images, with $\pm$ denoting the bootstrap standard error (SE) over $30$ pair-level resamples. Complementary trajectory metrics are the pixel-step uniformity (coefficient of variation, $\text{CV} = \text{std}/\text{mean}$, of the $L_1$ difference between consecutive frames), the max jump ($\max/\text{mean}$ of consecutive changes), and the relative midpoint sharpness (Laplacian variance at $\alpha = 0.5$ divided by the endpoint mean). For biometric identity, FaceNet inputs are resized from $64 \times 64$ to $160 \times 160$ via bicubic interpolation, scaled with $(x - 127.5)/128.0$, and $L_2$-normalized; across the $24$ distinct pairs ($A$ vs.\ $B$), the unrelated-identity calibration baseline is $0.066$ (range $[-0.238, 0.369]$). From the FaceNet cosine-similarity curves $\text{sim}_A(\alpha)$ and $\text{sim}_B(\alpha)$, we derive endpoint and midpoint identity, the crossover point $\alpha^*$, and the Spearman rank-correlation monotonicity $\rho_S = \frac{1}{2}\bigl(-\text{Spearman}(\alpha, \text{sim}_A) + \text{Spearman}(\alpha, \text{sim}_B)\bigr)$. Statistical significance relative to Sinkhorn OT is assessed via $2{,}000$ paired pair-level bootstrap resamples ($95\%$ confidence intervals excluding zero).
+
+
+\section{Experiments and Results}
+\label{sec:results}
+
+\subsection{Autoencoders and Structural Variants}
+\label{sec:res_ae_note}
+
+Table~\ref{tab:master_recon} reports reconstruction and prior-generation FID for all configurations under the common $1{,}000$-sample protocol. The baseline \texttt{AE\_complex1} ($z = 128$) reaches a reconstruction FID of $72.94$ (\texttt{val\_loss} $= 0.1351$), with visibly blurred contours, hair, and eyes. Doubling the latent size (\texttt{AE\_complex1\_latent}, $z = 256$) lowers reconstruction FID by $9.29$ points to $63.65$ and reduces \texttt{val\_loss} to $0.1077$ even with half the epoch budget ($30$ vs.\ $60$ epochs, using cosine decay and still decreasing at epoch~$30$), confirming that $z = 128$ acts as a genuine information bottleneck. Residual blocks (\texttt{AE\_complex2}) add $41.5\%$ more parameters and roughly $60\%$ more compute and lower \texttt{val\_loss} by $\sim 7\%$ (to $0.0998$), yet do not improve FID ($64.40$), demonstrating that optimizing pixelwise $L_1 + \text{SSIM}$ further is bounded by the $256$-d bottleneck rather than gradient flow and motivating perceptual regularization. Adding the VGG16 perceptual loss (\texttt{AE\_complex2\_VGG}) yields the best flat deterministic RGB score ($61.17$, $-2.48$ points vs.\ \texttt{AE\_complex1\_latent}), although this gain is only slightly larger than the estimation noise discussed in Section~\ref{sec:limitations}. However, unregularized empty regions in deterministic latent spaces still motivate transitioning to VAEs. Scaling to $z = 512$ and $21.37\text{M}$ parameters (\texttt{AE\_complex3}, $\approx 2$\,h\,$15$\,min of training) alters three factors simultaneously ($z: 256 \to 512$, doubled channel widths, and RGB to grayscale, yielding $8{:}1$ compression) and is therefore not a single-factor ablation; it obtains $55.73$ versus $57.23$ for \texttt{AE\_complex2\_VGG} re-evaluated in grayscale: a $1.50$-point difference, within noise, for $5.6\times$ more parameters.
+
+\begin{table}[htbp]
+\centering
+\caption{Reconstruction and prior-generation FID ($1{,}000$ test samples) for all evaluated models.}
+\label{tab:master_recon}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Model} & \textbf{Latent} & \textbf{Params} & \multicolumn{2}{c}{\textbf{FID}} \\
+\cmidrule(l){4-5}
+ & & & Recon. & Gen. \\
+\midrule
+\texttt{AE\_complex1} & $128$ & $2.74$M & $72.94$ & --- \\
+\texttt{AE\_complex1\_latent} & $256$ & $3.79$M & $63.65$ & --- \\
+\texttt{AE\_complex2} (residual) & $256$ & $5.36$M & $64.40$ & --- \\
+\texttt{AE\_complex2\_VGG} & $256$ & $3.79$M & $61.17$ & --- \\
+\texttt{AE\_complex3} (gray) & $512$ & $21.37$M & $55.73$ & --- \\
+\addlinespace
+Spatial Bottleneck & $4{\times}4{\times}16$ & $\mathbf{1.68}$M & $61.52$ & --- \\
+\quad + CBAM & $4{\times}4{\times}16$ & $1.71$M & $60.37$ & --- \\
+\quad + Self-Attention & $4{\times}4{\times}16$ & $1.78$M & $\mathbf{60.53}$ & --- \\
+\addlinespace
+\texttt{VAE\_complex1} ($\beta{=}1$) & $256$ & $4.83$M & $61.57$ & $87.43$ \\
+\texttt{VAE\_complex2} ($\beta{=}1$) & $16$ & $1.88$M & $97.12$ & $103.60$ \\
+\texttt{VAE\_complex2} ($\beta{=}0.5$) & $32$ & $2.08$M & $93.28$ & $106.43$ \\
+\texttt{VAE\_complex2} ($\beta{=}1$) & $32$ & $2.08$M & $92.08$ & $102.69$ \\
+\texttt{VAE\_complex2} ($\beta{=}2$) & $32$ & $2.08$M & $91.77$ & $101.20$ \\
+\texttt{VAE\_complex2} ($\beta{=}1$) & $64$ & $2.47$M & $85.53$ & $98.19$ \\
+\addlinespace
+VAE-GAN control ($\lambda_{\text{adv}}{=}0$) & $256$ & $4.83$M & $61.99$ & $86.64$ \\
+VAE-GAN ($\lambda_{\text{adv}}{=}0.02$) & $256$ & $4.83$M\,+\,$0.66$M & $66.26$ & $82.02$ \\
+\addlinespace
+Diffusion U-Net & $x_T$ & $8.89$M & $83.20$ & $\mathbf{37.24}$ \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.3em}
+\end{table}
+
+Starting from \texttt{AE\_complex2\_VGG}, the Spatial Bottleneck reduces parameters by $55.6\%$ ($3.79\text{M} \to 1.68\text{M}$) and lowers \texttt{val\_loss} by $2.4\%$ ($0.1232$ vs.\ $0.1262$) while preserving reconstruction FID ($61.52$ vs.\ $61.17$), consistent with its $\sim 46 \times 46$ px receptive field; its $24$-pair frame FID is slightly higher ($101.76$ vs.\ $98.75$). Adding Self-Attention at $8 \times 8$ gives \texttt{val\_loss} $= 0.1222$ and reconstruction FID $= 60.53$ (frame FID $102.13$), so neither attention nor the spatial bottleneck moves FID beyond the $\sim 60$--$61$ plateau at $64 \times 64$ (the final learned scalar $\gamma$ was not inspected after training). For CBAM, standalone training reduced \texttt{val\_loss} by $5.1\%$ ($0.1169$ vs.\ $0.1232$) with only $+1.58\%$ parameters ($+26.6\text{k}$) and reported FID $60.37$, but the reloaded checkpoint produced degraded reconstructions (endpoint MSE $0.017$ on the $24$ pairs, washed-out colors, frame FID $133.54$). We report this as a reproducibility caveat and do not draw conclusions about CBAM.
+
+\subsection{Variational Models: Latent Size, $\beta$, Adversarial Training, and Interpolation}
+
+\texttt{VAE\_complex1} ($z = 256$, $\beta = 1$) keeps all $256$ latent dimensions active on the validation set ($\text{Var}(\mu_j) > 0.01$; $\text{KL} = 350.55$ nats, mean norm $\|\mu\| = 14.92$ vs.\ $\sqrt{256} = 16.00$, no posterior collapse) and matches the deterministic reconstruction FID ($61.57$ vs.\ $61.17$), while enabling prior sampling (FID $87.43$). At fixed $\beta = 1$, increasing $z$ over $\{16, 32, 64, 256\}$ (the last point from \texttt{VAE\_complex1}) improves every metric monotonically: test MSE $0.01810 \to 0.01215 \to 0.00870 \to 0.00463$, SSIM $0.617 \to 0.674 \to 0.735 \to 0.833$, reconstruction FID $97.12 \to 92.08 \to 85.53 \to 61.57$, prior FID $103.60 \to 102.69 \to 98.19 \to 87.43$, and morph-frame FID $124.77 \to 121.99 \to 120.83 \to 99.19$. In contrast, varying $\beta \in \{0.5, 1, 2\}$ at $z = 32$ has almost no effect: with the KL normalized by $12{,}288$ pixel values, it accounts for only $1.8$--$5.3\%$ of the loss, and reconstruction FID ($93.28 / 92.08 / 91.77$) and test MSE ($0.01216 / 0.01215 / 0.01214$) barely change. Larger $\beta$ values were not tested.
+
+Adversarial fine-tuning (VAE-GAN, $\lambda_{\text{adv}} = 0.02$) trades reconstruction for prior realism. Prior FID improves to $82.02$ (control: $86.64$; base VAE: $87.43$), but reconstruction FID rises to $66.26$ (control: $61.99$), test MSE rises to $0.00583$ ($+26\%$ vs.\ $0.00463$ for the base VAE, though the $\lambda_{\text{adv}} = 0$ control already accounts for an increase to $0.00531$, or $+15\%$, due to the fine-tuning schedule, leaving $+9.8\%$ attributable to the discriminator), SSIM drops to $0.799$ (control: $0.825$), frame FID worsens to $102.91$ (control: $98.33$), and outputs show mild reddish saturation and lower endpoint identity ($0.567$; control: $0.609$; base VAE: $0.603$).
+
+For interpolation, on the $24$-pair benchmark with \texttt{VAE\_complex2}, SLERP preserves the normalized midpoint latent norm ($1.00$--$1.02$, vs.\ $0.71$--$0.72$ for LERP) and yields sharper midpoints ($0.82$--$0.91$ vs.\ $0.57$--$0.63$), at the cost of less uniform pixel-space steps (CV $0.201$--$0.212$ for SLERP vs.\ $0.121$--$0.130$ for LERP at $z \le 64$, and $0.204$ vs.\ $0.170$ at $z = 256$) and without a consistent frame-FID gain. Midpoint sharpness drops sharply on hard cross-gender, large-yaw pairs under both trajectories (easy pairs: $0.71$--$0.77$ LERP vs.\ $0.97$--$1.08$ SLERP; hard pairs: $0.42$--$0.53$ LERP vs.\ $0.66$--$0.78$ SLERP; Fig.~\ref{fig:vae_morph_pairs}).
+
+\begin{figure}[!t]
+\centering
+\begin{subfigure}[b]{0.95\linewidth}
+\centering
+\includegraphics[width=\linewidth]{figures/vae_complex2_08_par.png}
+\caption{First easy pair.}
+\end{subfigure}
+\par\vspace{0.4em}
+\begin{subfigure}[b]{0.95\linewidth}
+\centering
+\includegraphics[width=\linewidth]{figures/vae_complex2_10_par.png}
+\caption{First hard pair.}
+\end{subfigure}
+\caption{Nine-step LERP morphs.}
+\label{fig:vae_morph_pairs}
+\end{figure}
+
+\subsection{Diffusion Model}
+
+The diffusion U-Net ($8.89\text{M}$ parameters, $70$ epochs, $\approx 104$\,s/epoch on a Colab L4) shows the opposite specialization. On validation ($500$ samples, DDIM $25$ steps, $\eta = 0$), FID falls from $201.21$ at epoch~$5$ to $84.31$ at epoch~$30$ and $69.34$ at epoch~$70$ (best validation MSE $0.03608$ at epoch~$64$). Sampling choices matter: raising $\eta$ across $\{0, 0.5, 1\}$ at $50$ steps improves validation FID monotonically ($69.39 \to 60.91 \to 53.74$), and increasing steps from $10$ to $100$ at $\eta = 1$ improves it from $67.31$ to $52.57$, at the cost of $7.52\text{ s}$ to $74.39\text{ s}$ per $500$ generated faces (versus single-pass decoding in AE/VAE). With these settings (DDIM-100, $\eta = 1$), the test generation FID is $37.24$, the lowest of all models, though still above the real-data floor of $21.77$. Validation ($500$ samples) and test ($1{,}000$ samples) FIDs are not directly comparable because FID is biased upward for smaller samples.
+
+In contrast, deterministic DDIM inversion ($50$ steps, $\eta = 0$) gives $L_1 = 0.1036$, SSIM $= 0.7633$, and reconstruction FID $= 83.20$, with visible inversion artifacts (Fig.~\ref{fig:diff_morph}), probably related to the limited training budget. Because deterministic inversion remained undertrained within the compute budget and DDIM morph trajectories were not exported for the $24$-pair benchmark, diffusion was omitted from the unified quantitative comparison in Section~\ref{sec:res_bench}.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/diffusion_generator_12_morphing_de_caras_inversion_ddim_pasos_slerp.png}
+\caption{Diffusion morphs on three test pairs.}
+\label{fig:diff_morph}
+\end{figure}
+
+\subsection{Morphing Benchmark: Generative vs.\ Classical Methods}
+\label{sec:res_bench}
+
+From the configurations in Table~\ref{tab:master_recon}, $9$ representative generative models were selected for the unified $24$-pair morphing benchmark ($41$ steps, latent LERP) alongside the two classical baselines ($11$ methods in total): four earlier deterministic AEs (\texttt{AE\_complex1}, \texttt{AE\_complex1\_latent}, \texttt{AE\_complex2}, and grayscale \texttt{AE\_complex3}) were omitted as superseded by \texttt{AE\_complex2\_VGG}; from \texttt{VAE\_complex2}, the representative $z = 32, \beta = 1$ and $z = 64, \beta = 1$ checkpoints were included; and diffusion was omitted because its bad visuable results.
+
+At first sight, the classical baselines look superior. Cross-dissolve obtains the lowest frame FID ($71.13 \pm 4.54$), zero endpoint MSE, perfect endpoint identity ($1.000$), the highest step uniformity ($\text{CV} = 0.008$), the highest midpoint identity ($0.471$), and the highest Spearman monotonicity ($0.980$); Sinkhorn OT is second in frame FID ($77.59 \pm 5.25$, not significantly different from Cross-dissolve: $\Delta = -6.46$, $95\%$ CI $[-11.69, 2.40]$) and has the highest midpoint sharpness ($1.240$, monotonicity $0.934$).
+
+Visual inspection, however, reveals the evaluation paradox described in Section~\ref{sec:intro}. Both classical baselines show double exposure and duplicated contours, especially on hard pairs, where eyes, noses, and jawlines appear overlaid (additional strips are available in~\cite{repo2026}). Because both faces remain visible at $\alpha = 0.5$, FaceNet assigns a high midpoint similarity to pixel blending (far above the unrelated-person baseline of $0.066$), and neither FID nor Laplacian-variance sharpness penalizes the structural ghosting or warping edge artifacts. This conclusion rests on qualitative inspection; we did not define a quantitative ghosting metric.
+
+In contrast, all neural models achieve significantly lower maximum step jumps than Sinkhorn OT ($\Delta \in [-0.356, -0.210]$), preventing abrupt mid-trajectory warps. Generative models with a non-adversarial $256$-d latent (frame FID: VAE-GAN control $98.33 \pm 3.99$, \texttt{AE\_complex2\_VGG} $98.75 \pm 4.68$, \texttt{VAE\_complex1} $99.19 \pm 3.77$, Spatial Bottleneck $101.76 \pm 3.92$, Self-Attention $102.13 \pm 4.29$) synthesize a single coherent intermediate face. They reach Spearman monotonicity $0.949$--$0.967$ (with \texttt{AE\_complex2\_VGG} at $0.967$ significantly outperforming Sinkhorn OT at $0.934$, $95\%$ CI $[0.002, 0.066]$), crossover points $\alpha^* \in [0.485, 0.560]$, midpoint identity $0.288$--$0.325$ (statistically indistinguishable from Sinkhorn's $0.310$ for the leading $256$-d models at $0.306$--$0.325$), endpoint MSE $0.005$, and endpoint identity $0.588$--$0.632$. Their higher frame FID relative to blending partly reflects endpoint reconstruction error. Reducing the latent to $z = 64$ and $z = 32$ degrades morphs sharply: frame FID $120.83 \pm 4.09$ and $121.99 \pm 4.35$, endpoint identity $0.405$ and $0.333$, midpoint identity $0.240$ and $0.154$, and monotonicity $0.847$ and $0.789$. The spatial-bottleneck models give significantly more uniform steps than Sinkhorn OT (CV $0.120$ and $0.117$, $\Delta = -0.034$ and $-0.037$, vs.\ $0.168$--$0.200$ for flat $256$-d bottlenecks) with slightly lower endpoint identity than \texttt{AE\_complex2\_VGG} ($0.588$ and $0.610$ vs.\ $0.632$), while remaining comparable to or above the flat $256$-d VAEs ($0.603$--$0.609$ non-adversarial; $0.567$ for VAE-GAN). VAE-GAN also worsens frame FID ($102.91 \pm 4.55$) and monotonicity ($0.941$).
+
+Overall, the results support H2 and only partly H1: latent capacity is by far the dominant factor, whereas perceptual loss, attention, spatial bottlenecks, and adversarial training produce small or negative changes.
+
+\subsection{Semantic Directions in the VAE Latent Space}
+
+As a complementary analysis, we computed difference-of-means directions (Eq.~\eqref{eq:semantic}) for five CelebA attributes on the VAEs with $z = 32$ and $z = 256$, editing $200$ disjoint test images at $\alpha = +1$ and measuring attribute shifts with the independent CNN classifier (test AUC $0.964$--$0.997$) and FaceNet identity relative to the unedited VAE reconstruction at $\alpha = 0$. Table~\ref{tab:semantic_editing} summarizes the results.
+
+\begin{table}[htbp]
+\centering
+\caption{Semantic latent editing on $200$ test images ($\alpha = +1$), reported as $z{=}32$ / $z{=}256$. Both $\Delta p$ and FaceNet ID are measured relative to the unedited reconstruction at $\alpha = 0$.}
+\label{tab:semantic_editing}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Attribute} & \textbf{$\Delta p$} & \textbf{Selectivity} & \textbf{FaceNet ID} \\
+\midrule
+\texttt{Smiling} & $+0.478$ / $+0.413$ & $0.868$ / $0.911$ & $0.854$ / $0.870$ \\
+\texttt{Eyeglasses} & $+0.008$ / $+0.028$ & $0.113$ / $0.292$ & $0.759$ / $0.775$ \\
+\texttt{Male} & $+0.356$ / $+0.261$ & $0.805$ / $0.788$ & $0.596$ / $0.742$ \\
+\texttt{Blond\_Hair} & $+0.149$ / $+0.154$ & $0.665$ / $0.682$ & $0.811$ / $0.857$ \\
+\texttt{Heavy\_Makeup} & $+0.327$ / $+0.320$ & $0.826$ / $0.815$ & $0.783$ / $0.816$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three patterns emerge. First, \texttt{Smiling} is only weakly correlated with the other directions (maximum cosine $+0.32$ / $+0.27$ with \texttt{Heavy\_Makeup}), giving the largest shift, high selectivity ($0.868$ / $0.911$), and good identity preservation (Fig.~\ref{fig:sem_grid}). In contrast, \texttt{Heavy\_Makeup} and \texttt{Male} have a cosine similarity of $-0.94$, likely reflecting their co-occurrence in CelebA, so makeup edits also shift apparent gender; \texttt{Male} reduces identity most at $z = 32$ ($0.596$), and \texttt{Blond\_Hair} leaks into overall brightness and feminization. Second, \texttt{Eyeglasses} is rare in CelebA ($\sim 6\%$), so $\alpha = 1$ barely activates it; $\alpha = 2$ raises $\Delta p$ to $+0.17$ / $+0.44$. Third, $z = 256$ preserves identity better than $z = 32$ for all five attributes ($0.742$--$0.870$ vs.\ $0.596$--$0.854$), although its target shift $\Delta p$ is not uniformly larger. In addition, linear separability in the latent space itself improves substantially from $z = 32$ to $z = 256$ (mean-direction test AUC $0.807$--$0.948$ vs.\ $0.934$--$0.975$, most notably for \texttt{Eyeglasses}: $0.807 \to 0.962$).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth]{figures/direcciones_semanticas_05_direccion_top3.png}
+\caption{\texttt{Smiling} edits on three test portraits along $\alpha \in [-1.5, 2.0]$ (\texttt{VAE\_complex1}, $z = 256$).}
+\label{fig:sem_grid}
+\end{figure}
+
+\subsection{Limitations}
+\label{sec:limitations}
+
+Our findings are bounded by several factors. All models operate at $64 \times 64$ resolution, which limits fine detail and probably contributes to the $\sim 60$--$61$ FID plateau. All networks were trained with a single seed, and FID on $1{,}000$ samples is biased and noisy; we did not estimate its variance, so differences of $1$--$2$ points should not be over-interpreted. Furthermore, effective batch sizes seen by batch normalization differed across configurations ($32$ in \texttt{AE\_complex3}, $64$ in \texttt{VAE\_complex2} and VAE-GAN, and $128$ in \texttt{VAE\_complex1} and earlier AEs), and the diffusion U-Net was trained on a $40{,}000$-image subset rather than all $60{,}000$ training images. The final learned residual scalar $\gamma$ in Self-Attention was not inspected after training, and adversarial hyperparameters ($\lambda_{\text{adv}}$ and discriminator learning rate) in VAE-GAN were not tuned. The diffusion model did not reach clean inversion within its training budget. Finally, the ghosting analysis is qualitative and relies on automated metrics without human perceptual ratings.
+
+\section{Conclusions}
+\label{sec:conclusions}
+
+This paper presented a controlled empirical comparison of deterministic autoencoders, structural bottleneck and attention extensions, variational autoencoders, VAE-GAN, denoising diffusion (U-Net DDPM/DDIM), and classical pixel-level and optimal-transport baselines for progressive facial morphing on $64 \times 64$ aligned CelebA dataset. Across all experiments, latent bottleneck capacity ($z = 256$) proved to be the dominant driver of reconstruction fidelity and ghosting-free morphing coherence, partially supporting H1: doubling $z$ from $128$ to $256$ reduced reconstruction FID from $72.94$ to $63.65$, and adding VGG16 perceptual regularization brought it to $61.17$ (\texttt{AE\_complex2\_VGG}) and $61.57$ (\texttt{VAE\_complex1}). By contrast, residual blocks did not improve FID ($64.40$ vs.\ $63.65$, within estimation noise), $8 \times 8$ Self-Attention ($60.53$) remained on the same $\sim 60$--$61$ plateau, and brute-force scaling in grayscale (\texttt{AE\_complex3}, $55.73$ vs.\ $57.23$ for \texttt{AE\_complex2\_VGG} in grayscale) yielded only a noise-level gain at $5.6\times$ the parameter count. Replacing the dense projection with a $4 \times 4 \times 16$ Spatial Bottleneck reduced parameters by $55.6\%$ relative to \texttt{AE\_complex2\_VGG} (to $1.68\text{M}$) while preserving reconstruction ($\text{FID} = 61.52$) and morphing quality (frame $\text{FID} = 101.76$) and improving step uniformity ($\text{CV} = 0.120$).
+
+Adversarial fine-tuning and diffusion exposed a sharp trade-off between unconditional generation and faithful inversion: VAE-GAN improved prior FID to $82.02$ at the expense of reconstruction ($\text{FID} = 66.26$), while the diffusion U-Net achieved the lowest overall generation FID ($37.24$ with DDIM-100, $\eta = 1$) but degraded under deterministic $50$-step DDIM inversion ($\text{FID} = 83.20$). Confirming H2, classical cross-dissolve ($71.13$) and Sinkhorn OT ($77.59$) led frame FID and midpoint identity ($0.471$) on the $24$-pair benchmark solely because double exposure retains both faces simultaneously, whereas non-adversarial $256$-d generative models synthesized a single coherent intermediate face with Spearman monotonicity of $0.949$--$0.967$ and endpoint identity of $0.588$--$0.632$. Finally, $256$-d VAE spaces supported selective linear editing on weakly correlated attributes such as \texttt{Smiling} (selectivity $0.911$, FaceNet identity $0.870$) while exposing dataset correlations such as \texttt{Heavy\_Makeup} versus \texttt{Male} (cosine $-0.94$). Future work will scale this benchmark to $128 \times 128$ and $256 \times 256$ resolutions, investigate latent diffusion with improved inversion, incorporate explicit disentanglement objectives to reduce attribute leakage, and validate ghosting suppression through human perceptual studies.
+
+\section{Acknowledgements}
+
+This work was developed within the \emph{Algorithms and Architectures for Image Processing} course at the Universidad Polit\'ecnica de Madrid (ETSISI). The authors acknowledge the computational resources used during training and evaluation, including local Apple M5 and NVIDIA RTX 3050 Laptop hardware as well as Google Colab T4 and L4 GPU instances.
+
+\section{References}
+
+\begingroup
+\renewcommand{\section}[2]{}%
+\begin{thebibliography}{99}
+\setlength{\itemsep}{2pt}
+\bibitem{wolberg1998} G. Wolberg, ``Image morphing: A survey,'' \textit{The Visual Computer}, vol.~14, pp.~360--372, 1998.
+\bibitem{scherhag2019} U. Scherhag, C. Rathgeb, J. Merkle, R. Breithaupt, and C. Busch, ``Face recognition systems under morphing attacks: A survey,'' \textit{IEEE Access}, vol.~7, pp.~23012--23026, 2019.
+\bibitem{cuturi2013} M. Cuturi, ``Sinkhorn distances: Lightspeed computation of optimal transport,'' in \textit{Adv. Neural Inf. Process. Syst. (NeurIPS)}, vol.~26, pp.~2292--2300, 2013.
+\bibitem{makrushin2017} A. Makrushin, T. Neubert, and J. Dittmann, ``Automatic generation and detection of visually faultless facial morphs,'' in \textit{Proc. 12th Int. Joint Conf. Comput. Vis., Imaging Comput. Graph. Theory Appl. (VISIGRAPP)}, vol.~3, pp.~39--50, 2017.
+\bibitem{masci2011} J. Masci, U. Meier, D. Cire\c{s}an, and J. Schmidhuber, ``Stacked convolutional auto-encoders for hierarchical feature extraction,'' in \textit{Proc. Int. Conf. Artif. Neural Netw. (ICANN)}, LNCS vol.~6791, pp.~52--59, 2011.
+\bibitem{wang2004} Z. Wang, A. C. Bovik, H. R. Sheikh, and E. P. Simoncelli, ``Image quality assessment: From error visibility to structural similarity,'' \textit{IEEE Trans. Image Process.}, vol.~13, no.~4, pp.~600--612, Apr. 2004.
+\bibitem{simonyan2015} K. Simonyan and A. Zisserman, ``Very deep convolutional networks for large-scale image recognition,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2015.
+\bibitem{johnson2016} J. Johnson, A. Alahi, and L. Fei-Fei, ``Perceptual losses for real-time style transfer and super-resolution,'' in \textit{Proc. Eur. Conf. Comput. Vis. (ECCV)}, LNCS vol.~9906, pp.~694--711, 2016.
+\bibitem{kingma2014} D. P. Kingma and M. Welling, ``Auto-encoding variational Bayes,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2014.
+\bibitem{higgins2017} I. Higgins, L. Matthey, A. Pal, C. Burgess, X. Glorot, M. Botvinick, S. Mohamed, and A. Lerchner, ``$\beta$-VAE: Learning basic visual concepts with a constrained variational framework,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2017.
+\bibitem{white2016} T. White, ``Sampling generative networks,'' \textit{arXiv preprint arXiv:1609.04468}, 2016.
+\bibitem{woo2018} S. Woo, J. Park, J.-Y. Lee, and I. S. Kweon, ``CBAM: Convolutional block attention module,'' in \textit{Proc. Eur. Conf. Comput. Vis. (ECCV)}, pp.~3--19, 2018.
+\bibitem{zhang2019} H. Zhang, I. Goodfellow, D. Metaxas, and A. Odena, ``Self-attention generative adversarial networks,'' in \textit{Proc. Int. Conf. Mach. Learn. (ICML)}, PMLR vol.~97, pp.~7354--7363, 2019.
+\bibitem{larsen2016} A. B. L. Larsen, S. K. S\o{}nderby, H. Larochelle, and O. Winther, ``Autoencoding beyond pixels using a learned similarity metric,'' in \textit{Proc. Int. Conf. Mach. Learn. (ICML)}, PMLR vol.~48, pp.~1558--1566, 2016.
+\bibitem{isola2017} P. Isola, J.-Y. Zhu, T. Zhou, and A. A. Efros, ``Image-to-image translation with conditional adversarial networks,'' in \textit{Proc. IEEE Conf. Comput. Vis. Pattern Recognit. (CVPR)}, pp.~1125--1134, 2017.
+\bibitem{ho2020} J. Ho, A. Jain, and P. Abbeel, ``Denoising diffusion probabilistic models,'' in \textit{Adv. Neural Inf. Process. Syst. (NeurIPS)}, vol.~33, pp.~6840--6851, 2020.
+\bibitem{nichol2021} A. Q. Nichol and P. Dhariwal, ``Improved denoising diffusion probabilistic models,'' in \textit{Proc. Int. Conf. Mach. Learn. (ICML)}, PMLR vol.~139, pp.~8162--8171, 2021.
+\bibitem{song2021} J. Song, C. Meng, and S. Ermon, ``Denoising diffusion implicit models,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2021.
+\bibitem{heusel2017} M. Heusel, H. Ramsauer, T. Unterthiner, B. Nessler, and S. Hochreiter, ``GANs trained by a two time-scale update rule converge to a local Nash equilibrium,'' in \textit{Adv. Neural Inf. Process. Syst. (NeurIPS)}, vol.~30, pp.~6626--6637, 2017.
+\bibitem{schroff2015} F. Schroff, D. Kalenichenko, and J. Philbin, ``FaceNet: A unified embedding for face recognition and clustering,'' in \textit{Proc. IEEE Conf. Comput. Vis. Pattern Recognit. (CVPR)}, pp.~815--823, 2015.
+\bibitem{cao2018} Q. Cao, L. Shen, W. Xie, O. M. Parkhi, and A. Zisserman, ``VGGFace2: A dataset for recognising faces across pose and age,'' in \textit{Proc. IEEE Int. Conf. Autom. Face Gesture Recognit. (FG)}, pp.~67--74, 2018.
+\bibitem{liu2015} Z. Liu, P. Luo, X. Wang, and X. Tang, ``Deep learning face attributes in the wild,'' in \textit{Proc. IEEE Int. Conf. Comput. Vis. (ICCV)}, pp.~3730--3738, 2015.
+\bibitem{repo2026} D. Moraleda S\'anchez and D. Santiago Ruiz, ``Morphing with generative models: Code and supplementary material,'' GitHub repository, 2026. [Online]. Available: \url{https://github.com/daaniii22/morphing}
+\bibitem{odena2016} A. Odena, V. Dumoulin, and C. Olah, ``Deconvolution and checkerboard artifacts,'' \textit{Distill}, 2016, doi: 10.23915/distill.00003.
+\bibitem{perez2018} E. Perez, F. Strub, H. de Vries, V. Dumoulin, and A. Courville, ``FiLM: Visual reasoning with a general conditioning layer,'' in \textit{Proc. AAAI Conf. Artif. Intell.}, vol.~32, no.~1, pp.~3942--3951, 2018.
+\end{thebibliography}
+\endgroup
+
+\section*{Authors' background}
+
+\begin{table}[htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Name} & \textbf{Title} & \textbf{Research Field} & \textbf{Personal website} \\
+\midrule
+Daniel Moraleda S\'anchez & Student & Computer Vision, Generative Models & \url{https://www.linkedin.com/in/daniel-moraleda-sanchez/} \\
+David Santiago Ruiz & Student & Computer Vision, Generative Models & \url{https://www.linkedin.com/in/david-santiago-ruiz-a56ab832a/} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\end{document}
